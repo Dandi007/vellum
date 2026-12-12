@@ -452,6 +452,8 @@ class PgOps implements DriverOps {
         next_seq = EXCLUDED.next_seq,
         deleted_at = NULL,
         search_tsv = EXCLUDED.search_tsv,
+        created_at = EXCLUDED.created_at,
+        created_by = EXCLUDED.created_by,
         updated_at = EXCLUDED.updated_at,
         updated_by = EXCLUDED.updated_by`,
       [

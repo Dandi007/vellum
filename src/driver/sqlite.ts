@@ -649,6 +649,8 @@ export class SqliteDriver implements StorageDriver {
           bytes = excluded.bytes,
           next_seq = excluded.next_seq,
           deleted_at = NULL,
+          created_at = excluded.created_at,
+          created_by = excluded.created_by,
           updated_at = excluded.updated_at,
           updated_by = excluded.updated_by`,
       )

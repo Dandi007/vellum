@@ -9,7 +9,7 @@ WORKDIR /build
 ARG NPM_REGISTRY=""
 COPY package.json package-lock.json* tsconfig.json ./
 RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi \
-  && npm install --no-audit --no-fund
+  && npm install --ignore-scripts --no-audit --no-fund
 COPY src ./src
 RUN npm run build \
   && mkdir -p /pack \
@@ -23,7 +23,7 @@ ARG NPM_REGISTRY=""
 # Layer 1 (cached across src/ edits & mutants): external test & runtime deps only
 COPY e2e/package.json e2e/package-lock.json* ./
 RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi \
-  && npm install --no-audit --no-fund
+  && npm install --ignore-scripts --no-audit --no-fund
 
 # Layer 2 (offline, <1s): unpack ONLY the built @dandi007/vellum tarball into node_modules
 COPY --from=pkg-builder /pack/vellum.tgz /opt/vellum-pkg/vellum.tgz
