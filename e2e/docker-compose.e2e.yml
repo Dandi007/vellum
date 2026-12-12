@@ -1,0 +1,53 @@
+# Isolated Docker Compose topology for Vellum dual-driver black-box E2E tests.
+# - Internal bridge network only (zero host ports published; safe for parallel worktrees).
+# - Stock postgres:16-alpine with zero custom C extensions.
+# - Ephemeral named volumes torn down with `docker compose down -v` on exit.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: vellum
+      POSTGRES_PASSWORD: vellum_e2e_password
+      POSTGRES_DB: vellum_e2e
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vellum -d vellum_e2e"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+    networks:
+      - e2e-net
+
+  e2e-runner:
+    image: ${VELLUM_E2E_IMAGE:-vellum-e2e-runner:e2e}
+    build:
+      context: ..
+      dockerfile: e2e/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      VELLUM_E2E_DRIVERS: "${VELLUM_E2E_DRIVERS:-sqlite,postgres}"
+      VELLUM_E2E_PG_URL: "postgres://vellum:vellum_e2e_password@postgres:5432/vellum_e2e"
+      VELLUM_E2E_DATA_DIR: "/data"
+      VELLUM_E2E_STATE_DIR: "/state"
+      VELLUM_RESTART_PHASE: "${VELLUM_RESTART_PHASE:-}"
+    volumes:
+      - sqlite-data:/data
+      - e2e-state:/state
+    networks:
+      - e2e-net
+    profiles:
+      - runner
+
+volumes:
+  pg-data:
+  sqlite-data:
+  e2e-state:
+
+networks:
+  e2e-net:
+    driver: bridge
+    internal: true
