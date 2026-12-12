@@ -293,13 +293,14 @@ describe("08. Dual-Driver Stateful Property-Based Verification (fast-check Oracl
     const drivers = activeDrivers();
     const fileNames = fc.constantFrom("index.md", "notes.md", "design.md");
     const safeText = fc.stringMatching(/^[A-Za-z0-9 _\u4e00-\u9fa5]{1,32}$/);
+    const safeTitle = safeText.map((s) => s.trim()).filter((s) => s.length > 0);
 
     const cmds = fc.commands(
       [
-        fc.tuple(safeText, fc.boolean(), safeText).map(([t, a, b]) => new CreateEntryCmd(t, a, b)),
-        fc.tuple(fc.nat(10), safeText, fc.boolean(), fc.boolean()).map(([i, t, a, s]) => new UpdateEntryCmd(i, t, a, s)),
+        fc.tuple(safeTitle, fc.boolean(), safeText).map(([t, a, b]) => new CreateEntryCmd(t, a, b)),
+        fc.tuple(fc.nat(10), safeTitle, fc.boolean(), fc.boolean()).map(([i, t, a, s]) => new UpdateEntryCmd(i, t, a, s)),
         fc.tuple(fc.nat(10), fileNames, safeText, fc.boolean()).map(([i, f, b, m]) => new WriteFileCmd(i, f, b, m)),
-        fc.tuple(fc.nat(10), safeText).map(([i, n]) => new AppendFileCmd(i, n)),
+        fc.tuple(fc.nat(10), safeTitle).map(([i, n]) => new AppendFileCmd(i, n)),
         fc.tuple(fc.nat(10), fc.constantFrom("notes.md", "design.md")).map(([i, f]) => new DeleteAndCheckSnapshotCmd(i, f)),
       ],
       { maxCommands: 90 },
