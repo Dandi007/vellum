@@ -150,6 +150,50 @@ if (activeDrivers().includes("sqlite") && activeDrivers().includes("postgres")) 
       const pgExported = await collectRows(dstPg.vellum.exportRows({ includeTokens: true }));
       await rtSqlite.vellum.importRows(pgExported);
       expect(await rtSqlite.vellum.computeDigests()).toEqual(await dstPg.vellum.computeDigests());
+
+      // 7. Malformed import row (invalid filename / bad snapshot revision) rejects with INVALID_INPUT and rolls back atomically
+      const badCtx = await createIsolatedDriver("postgres", { prefix: "mig_bad" });
+      try {
+        const badRows: ExportRow[] = [
+          pgExported[0]!,
+          {
+            kind: "entry",
+            tenant: "acme",
+            namespace: "case",
+            id: "c-bad001",
+            title: "Bad Export",
+            archived: false,
+            tags: [],
+            meta: {},
+            revision: 1,
+            deletedAt: null,
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            createdBy: "agent:bad",
+            updatedBy: "agent:bad",
+            files: [
+              {
+                filename: "../escape.md",
+                body: "malicious",
+                revision: 1,
+                lines: 1,
+                bytes: 9,
+                nextSeq: 1,
+                deletedAt: null,
+                createdAt: "2026-01-01T00:00:00.000Z",
+                updatedAt: "2026-01-01T00:00:00.000Z",
+                createdBy: "agent:bad",
+                updatedBy: "agent:bad",
+                snapshots: [],
+              },
+            ],
+          },
+        ];
+        await expectVellumError(badCtx.vellum.importRows(badRows), "INVALID_INPUT");
+        expect((await badCtx.vellum.computeDigests()).entries).toBe(0);
+      } finally {
+        await badCtx.cleanup();
+      }
     });
   });
 }

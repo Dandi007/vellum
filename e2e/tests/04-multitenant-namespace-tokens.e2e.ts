@@ -145,6 +145,8 @@ for (const driver of activeDrivers()) {
       await expectVellumError(v.entries("case").listEntries(wikiWorker), "FORBIDDEN");
       await expectVellumError(v.entries("case").createEntry(wikiWorker, { title: "Nope" }), "FORBIDDEN");
       await expectVellumError(v.search(wikiWorker, { namespace: "case", query: "hello" }), "FORBIDDEN");
+      // Empty namespace array MUST NOT bypass namespace allowlist
+      await expectVellumError(v.search(wikiWorker, { namespace: [], query: "hello" }), "INVALID_INPUT");
 
       // Missing / bogus token -> UNAUTHORIZED
       await expectVellumError(v.tokens.resolve(null), "UNAUTHORIZED");

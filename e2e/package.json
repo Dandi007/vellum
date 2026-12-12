@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@dandi007/vellum": "file:/opt/vellum-pkg/vellum.tgz",
+    "@node-rs/jieba": "^2.0.2",
     "fast-check": "^3.23.2",
     "pg": "^8.14.1"
   },

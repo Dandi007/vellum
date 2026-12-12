@@ -210,6 +210,16 @@ for (const driver of activeDrivers()) {
 
       await expectVellumError(tiny.createEntry(actor, { title: "   " }), "INVALID_INPUT");
       await expectVellumError(tiny.createEntry(actor, { title: "bad\0title" }), "INVALID_INPUT");
+      await expectVellumError(
+        tiny.createEntry(actor, {
+          title: "Duplicate Initial Files",
+          initialFiles: [
+            { filename: "dup.md", body: "first" },
+            { filename: "dup.md", body: "second" },
+          ],
+        }),
+        "INVALID_INPUT",
+      );
 
       const { entry } = await tiny.createEntry(actor, { title: "Validation Entry" });
 

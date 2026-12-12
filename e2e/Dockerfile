@@ -1,7 +1,7 @@
 # Pure black-box dual-driver E2E runner image for Vellum.
 # Stage 1 compiles and packs @dandi007/vellum into a publishable tarball.
-# Stage 2 installs ONLY that tarball into /e2e — src/ is physically absent in the runner,
-# enforcing strict black-box isolation and verifying package exports + declarations.
+# Stage 2 pre-installs external test/runtime dependencies in a cached layer,
+# then installs ONLY the packed tarball offline — src/ is physically absent in the runner.
 
 FROM node:24.22.1-bookworm-slim AS pkg-builder
 
@@ -20,10 +20,16 @@ FROM node:24.22.1-bookworm-slim AS e2e-runner
 
 WORKDIR /e2e
 ARG NPM_REGISTRY=""
-COPY --from=pkg-builder /pack/vellum.tgz /opt/vellum-pkg/vellum.tgz
+# Layer 1 (cached across src/ edits & mutants): external test & runtime deps only
 COPY e2e/package.json e2e/package-lock.json* ./
 RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi \
   && npm install --no-audit --no-fund
+
+# Layer 2 (offline, <1s): unpack ONLY the built @dandi007/vellum tarball into node_modules
+COPY --from=pkg-builder /pack/vellum.tgz /opt/vellum-pkg/vellum.tgz
+RUN rm -rf node_modules/@dandi007/vellum \
+  && mkdir -p node_modules/@dandi007/vellum \
+  && tar -xzf /opt/vellum-pkg/vellum.tgz --strip-components=1 -C node_modules/@dandi007/vellum
 
 COPY e2e/tsconfig.json e2e/vitest.config.ts ./
 COPY e2e/tests ./tests

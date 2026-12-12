@@ -172,6 +172,11 @@ for (const driver of activeDrivers()) {
         metaFilter: { collections: ["default"] },
       });
       expect(favorites.items.map((x) => x.id)).toEqual([d3.id, d1.id]);
+
+      // Invalid updatedSince & forged cursor timestamp must consistently reject with INVALID_INPUT on both drivers
+      await expectVellumError(wiki.listDocs(actor, { updatedSince: "not-a-timestamp" }), "INVALID_INPUT");
+      const forgedCursor = Buffer.from(JSON.stringify({ u: "garbage-date", i: "w-1" }), "utf8").toString("base64url");
+      await expectVellumError(wiki.listDocs(actor, { cursor: forgedCursor }), "INVALID_INPUT");
     });
   });
 }

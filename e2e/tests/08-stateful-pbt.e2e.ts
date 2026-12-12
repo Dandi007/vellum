@@ -302,7 +302,7 @@ describe("08. Dual-Driver Stateful Property-Based Verification (fast-check Oracl
         fc.tuple(fc.nat(10), safeText).map(([i, n]) => new AppendFileCmd(i, n)),
         fc.tuple(fc.nat(10), fc.constantFrom("notes.md", "design.md")).map(([i, f]) => new DeleteAndCheckSnapshotCmd(i, f)),
       ],
-      { maxCommands: 30 },
+      { maxCommands: 90 },
     );
 
     await fc.assert(
@@ -318,7 +318,7 @@ describe("08. Dual-Driver Stateful Property-Based Verification (fast-check Oracl
           const model: OracleModel = { entries: new Map(), seq: 0 };
           await fc.asyncModelRun(() => ({ model, real: { targets } }), seq);
 
-          // Final state cross-check: all live entries and archived flags match oracle on every driver
+          // Deep final state cross-check: entries, meta, live/deleted files, nextSeq, and every snapshot!
           for (const entry of model.entries.values()) {
             const fetched = await runOnAll(targets, (v) => v.entries("case").getEntry(actor, entry.id));
             for (const item of fetched) {
@@ -327,6 +327,50 @@ describe("08. Dual-Driver Stateful Property-Based Verification (fast-check Oracl
                 expect(item.value?.title).toBe(entry.title);
                 expect(item.value?.archived).toBe(entry.archived);
                 expect(item.value?.revision).toBe(entry.revision);
+                expect(item.value?.meta).toEqual(entry.meta);
+              }
+            }
+
+            const listedFiles = await runOnAll(targets, (v) => v.entries("case").listFiles(actor, entry.id));
+            const expectedLiveNames = [...entry.files.entries()]
+              .filter(([, f]) => !f.deleted)
+              .map(([name]) => name)
+              .sort();
+            for (const item of listedFiles) {
+              expect(item.ok).toBe(true);
+              if (item.ok) {
+                expect(item.value.map((f) => f.filename).sort()).toEqual(expectedLiveNames);
+                for (const fm of item.value) {
+                  const of = entry.files.get(fm.filename)!;
+                  expect(fm.revision).toBe(of.revision);
+                  expect(fm.nextSeq).toBe(of.nextSeq);
+                }
+              }
+            }
+
+            for (const [filename, of] of entry.files.entries()) {
+              const liveRead = await runOnAll(targets, (v) => v.entries("case").readFile(actor, entry.id, filename));
+              for (const item of liveRead) {
+                if (of.deleted) {
+                  expect(item.ok).toBe(false);
+                  if (!item.ok) expect(item.code).toBe("NOT_FOUND");
+                } else {
+                  expect(item.ok).toBe(true);
+                  if (item.ok) {
+                    expect(item.value.body).toBe(of.body);
+                    expect(item.value.revision).toBe(of.revision);
+                  }
+                }
+              }
+
+              for (const [rev, snapBody] of of.snapshots.entries()) {
+                const snapRead = await runOnAll(targets, (v) =>
+                  v.entries("case").readFile(actor, entry.id, filename, { atRevision: rev }),
+                );
+                for (const item of snapRead) {
+                  expect(item.ok).toBe(true);
+                  if (item.ok) expect(item.value.body).toBe(snapBody);
+                }
               }
             }
           }
@@ -334,7 +378,7 @@ describe("08. Dual-Driver Stateful Property-Based Verification (fast-check Oracl
           for (const c of localCtxs) await c.cleanup();
         }
       }),
-      { numRuns: 5 },
+      { numRuns: 6 },
     );
   }, 120000);
 });
