@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -208,7 +209,7 @@ export class SqliteDriver implements StorageDriver {
   readonly kind = "sqlite" as const;
   private readonly db: DatabaseSync;
   private writeChain: Promise<void> = Promise.resolve();
-  private inTx = false;
+  private readonly txScope = new AsyncLocalStorage<boolean>();
 
   constructor(private readonly dbPath: string) {
     if (dbPath !== ":memory:") {
@@ -338,7 +339,7 @@ export class SqliteDriver implements StorageDriver {
   }
 
   async withTransaction<T>(fn: (tx: DriverOps) => Promise<T>): Promise<T> {
-    if (this.inTx) {
+    if (this.txScope.getStore() === true) {
       return fn(this);
     }
 
@@ -351,9 +352,8 @@ export class SqliteDriver implements StorageDriver {
     await prev;
     try {
       this.withBusyRetry(() => this.db.exec("BEGIN IMMEDIATE;"));
-      this.inTx = true;
       try {
-        const result = await fn(this);
+        const result = await this.txScope.run(true, () => fn(this));
         this.withBusyRetry(() => this.db.exec("COMMIT;"));
         return result;
       } catch (err) {
@@ -363,8 +363,6 @@ export class SqliteDriver implements StorageDriver {
           // Ignore rollback failure if SQLite already aborted the transaction
         }
         throw err;
-      } finally {
-        this.inTx = false;
       }
     } finally {
       release();
@@ -1041,8 +1039,14 @@ export class SqliteDriver implements StorageDriver {
     }
 
     // Hold a consistent WAL read snapshot across entries, files, snapshots, and tokens
-    const startedReadTx = !this.inTx;
-    if (startedReadTx) {
+    const insideTx = this.txScope.getStore() === true;
+    let releaseRead: () => void = () => {};
+    if (!insideTx) {
+      const prev = this.writeChain;
+      this.writeChain = new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+      await prev;
       this.withBusyRetry(() => this.db.exec("BEGIN DEFERRED;"));
     }
     try {
@@ -1140,12 +1144,13 @@ export class SqliteDriver implements StorageDriver {
         }
       }
     } finally {
-      if (startedReadTx) {
+      if (!insideTx) {
         try {
           this.db.exec("ROLLBACK;");
         } catch {
           // Ignore if already ended
         }
+        releaseRead();
       }
     }
   }
