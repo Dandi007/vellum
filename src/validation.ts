@@ -305,6 +305,20 @@ export function jsonbContains(container: unknown, needle: unknown): boolean {
   return true;
 }
 
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+export function validateIsoTimestamp(value: unknown, field: string): string {
+  if (typeof value !== "string" || !ISO_TIMESTAMP_RE.test(value)) {
+    throw new VellumError("INVALID_INPUT", `${field} must be a valid ISO-8601 UTC timestamp`, { field });
+  }
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) {
+    throw new VellumError("INVALID_INPUT", `${field} is not a valid calendar timestamp`, { field });
+  }
+  return new Date(ms).toISOString();
+}
+
 export function encodeCursor(updatedAt: string, id: string): string {
   return Buffer.from(JSON.stringify({ u: updatedAt, i: id }), "utf8").toString("base64url");
 }
@@ -315,8 +329,175 @@ export function decodeCursor(cursor: string): { updatedAt: string; id: string } 
     if (typeof parsed.u !== "string" || typeof parsed.i !== "string") {
       throw new Error("bad cursor");
     }
-    return { updatedAt: parsed.u, id: parsed.i };
-  } catch {
+    const updatedAt = validateIsoTimestamp(parsed.u, "cursor");
+    const id = validateEntryId(parsed.i);
+    return { updatedAt, id };
+  } catch (err) {
+    if (err instanceof VellumError) throw err;
     throw new VellumError("INVALID_INPUT", "Invalid pagination cursor", { field: "cursor" });
   }
+}
+
+export function validateExportRow(
+  row: unknown,
+  namespaces: Record<string, NamespaceConfig>,
+): import("./types.js").ExportRow {
+  if (!row || typeof row !== "object") {
+    throw new VellumError("INVALID_INPUT", "Export row must be an object", { field: "row" });
+  }
+  const r = row as Record<string, unknown>;
+  if (r["kind"] === "entry") {
+    const tenant = validateTenant(r["tenant"]);
+    const namespace = validateNamespace(r["namespace"]);
+    const id = validateEntryId(r["id"]);
+    const title = validateTitle(r["title"]);
+    const archived = Boolean(r["archived"]);
+    const tags = normalizeTags(r["tags"]);
+    const meta = validateMetaObject(r["meta"], "meta");
+    const revision = validateExpectedRevision(r["revision"], "revision");
+    const deletedAt = r["deletedAt"] === null || r["deletedAt"] === undefined ? null : validateIsoTimestamp(r["deletedAt"], "deletedAt");
+    const createdAt = validateIsoTimestamp(r["createdAt"], "createdAt");
+    const updatedAt = validateIsoTimestamp(r["updatedAt"], "updatedAt");
+    const createdBy = validateActorName(r["createdBy"]);
+    const updatedBy = validateActorName(r["updatedBy"]);
+
+    if (!Array.isArray(r["files"])) {
+      throw new VellumError("INVALID_INPUT", "entry.files must be an array", { field: "files" });
+    }
+    const nsConfig = namespaces[namespace];
+    const seenFiles = new Set<string>();
+    const files: import("./types.js").ExportFileRow[] = [];
+
+    for (const rawFile of r["files"]) {
+      if (!rawFile || typeof rawFile !== "object") {
+        throw new VellumError("INVALID_INPUT", "file row must be an object", { field: "files" });
+      }
+      const f = rawFile as Record<string, unknown>;
+      const filename = validateFilename(f["filename"]);
+      if (seenFiles.has(filename)) {
+        throw new VellumError("INVALID_INPUT", `Duplicate filename '${filename}' in export entry '${id}'`, {
+          field: "files",
+        });
+      }
+      seenFiles.add(filename);
+      const checked = validateBody(f["body"], nsConfig);
+      const fRev = validateExpectedRevision(f["revision"], "file.revision");
+      const nextSeq = validateExpectedRevision(f["nextSeq"], "file.nextSeq");
+      const fDel = f["deletedAt"] === null || f["deletedAt"] === undefined ? null : validateIsoTimestamp(f["deletedAt"], "file.deletedAt");
+      const fCreatedAt = validateIsoTimestamp(f["createdAt"], "file.createdAt");
+      const fUpdatedAt = validateIsoTimestamp(f["updatedAt"], "file.updatedAt");
+      const fCreatedBy = validateActorName(f["createdBy"]);
+      const fUpdatedBy = validateActorName(f["updatedBy"]);
+
+      if (!Array.isArray(f["snapshots"])) {
+        throw new VellumError("INVALID_INPUT", "file.snapshots must be an array", { field: "snapshots" });
+      }
+      const seenRevs = new Set<number>();
+      const snapshots: import("./types.js").ExportSnapshotRow[] = [];
+      for (const rawSnap of f["snapshots"]) {
+        if (!rawSnap || typeof rawSnap !== "object") {
+          throw new VellumError("INVALID_INPUT", "snapshot row must be an object", { field: "snapshots" });
+        }
+        const s = rawSnap as Record<string, unknown>;
+        const sRev = validateExpectedRevision(s["revision"], "snapshot.revision");
+        if (sRev > fRev) {
+          throw new VellumError(
+            "INVALID_INPUT",
+            `Snapshot revision ${sRev} exceeds file revision ${fRev} for '${filename}'`,
+            { field: "snapshots" },
+          );
+        }
+        if (seenRevs.has(sRev)) {
+          throw new VellumError("INVALID_INPUT", `Duplicate snapshot revision ${sRev} for '${filename}'`, {
+            field: "snapshots",
+          });
+        }
+        seenRevs.add(sRev);
+        const sChecked = validateBody(s["body"], nsConfig);
+        snapshots.push({
+          revision: sRev,
+          body: sChecked.body,
+          lines: sChecked.lines,
+          bytes: sChecked.bytes,
+          createdAt: validateIsoTimestamp(s["createdAt"], "snapshot.createdAt"),
+          updatedAt: validateIsoTimestamp(s["updatedAt"], "snapshot.updatedAt"),
+          createdBy: validateActorName(s["createdBy"]),
+          updatedBy: validateActorName(s["updatedBy"]),
+        });
+      }
+
+      files.push({
+        filename,
+        body: checked.body,
+        revision: fRev,
+        lines: checked.lines,
+        bytes: checked.bytes,
+        nextSeq,
+        deletedAt: fDel,
+        createdAt: fCreatedAt,
+        updatedAt: fUpdatedAt,
+        createdBy: fCreatedBy,
+        updatedBy: fUpdatedBy,
+        snapshots,
+      });
+    }
+
+    return {
+      kind: "entry",
+      tenant,
+      namespace,
+      id,
+      title,
+      archived,
+      tags,
+      meta,
+      revision,
+      deletedAt,
+      createdAt,
+      updatedAt,
+      createdBy,
+      updatedBy,
+      files,
+    };
+  }
+
+  if (r["kind"] === "token") {
+    const id = validateEntryId(r["id"]);
+    if (typeof r["tokenHash"] !== "string" || !SHA256_HEX_RE.test(r["tokenHash"])) {
+      throw new VellumError("INVALID_INPUT", "token.tokenHash must be a 64-char lowercase SHA-256 hex digest", {
+        field: "tokenHash",
+      });
+    }
+    const tenant = validateTenant(r["tenant"]);
+    const actor = validateActorName(r["actor"]);
+    if (r["scope"] !== "read" && r["scope"] !== "write") {
+      throw new VellumError("INVALID_INPUT", "token.scope must be 'read' or 'write'", { field: "scope" });
+    }
+    let nsList: string[] | null = null;
+    if (r["namespaces"] !== null && r["namespaces"] !== undefined) {
+      if (!Array.isArray(r["namespaces"]) || r["namespaces"].length === 0) {
+        throw new VellumError("INVALID_INPUT", "token.namespaces must be null or a non-empty array", {
+          field: "namespaces",
+        });
+      }
+      nsList = [...new Set(r["namespaces"].map((n) => validateNamespace(n)))];
+    }
+    const label = typeof r["label"] === "string" ? r["label"] : "";
+    assertNoNul(label, "label");
+    return {
+      kind: "token",
+      id,
+      tokenHash: r["tokenHash"],
+      tenant,
+      actor,
+      scope: r["scope"],
+      namespaces: nsList,
+      label,
+      createdAt: validateIsoTimestamp(r["createdAt"], "token.createdAt"),
+      expiresAt: r["expiresAt"] === null || r["expiresAt"] === undefined ? null : validateIsoTimestamp(r["expiresAt"], "token.expiresAt"),
+      revokedAt: r["revokedAt"] === null || r["revokedAt"] === undefined ? null : validateIsoTimestamp(r["revokedAt"], "token.revokedAt"),
+    };
+  }
+
+  throw new VellumError("INVALID_INPUT", `Unknown export row kind: '${String(r["kind"])}'`, { field: "kind" });
 }
