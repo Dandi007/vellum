@@ -519,38 +519,74 @@ export class SqliteDriver implements StorageDriver {
 
   async listEntries(tenant: string, namespace: string, filter: ListEntriesFilter): Promise<ListEntriesResult> {
     const limit = Math.min(500, Math.max(1, filter.limit ?? 50));
-    const where: string[] = ["tenant = ?", "namespace = ?", "deleted_at IS NULL"];
-    const params: Array<string | number> = [tenant, namespace];
+    const baseWhere: string[] = ["tenant = ?", "namespace = ?", "deleted_at IS NULL"];
+    const baseParams: Array<string | number> = [tenant, namespace];
 
     if (filter.archived !== undefined) {
-      where.push("archived = ?");
-      params.push(filter.archived ? 1 : 0);
+      baseWhere.push("archived = ?");
+      baseParams.push(filter.archived ? 1 : 0);
     } else if (!filter.includeArchived) {
-      where.push("archived = 0");
+      baseWhere.push("archived = 0");
     }
 
     if (filter.updatedSince) {
-      where.push("updated_at >= ?");
-      params.push(filter.updatedSince);
+      baseWhere.push("updated_at >= ?");
+      baseParams.push(filter.updatedSince);
     }
-
-    if (filter.cursor) {
-      const c = decodeCursor(filter.cursor);
-      where.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
-      params.push(c.updatedAt, c.updatedAt, c.id);
-    }
-
-    const sql = `SELECT * FROM entries WHERE ${where.join(" AND ")} ORDER BY updated_at DESC, id DESC`;
-    const rows = this.withBusyRetry(() => this.db.prepare(sql).all(...params)) as unknown as RawEntryRow[];
 
     const normTag = filter.tag?.trim().toLowerCase();
+    if (normTag) {
+      baseWhere.push("EXISTS (SELECT 1 FROM json_each(entries.tags_json) WHERE value = ?)");
+      baseParams.push(normTag);
+    }
+
+    let cursorState = filter.cursor ? decodeCursor(filter.cursor) : null;
+
+    // Fast path when no metaFilter is present: exact bounded SQL LIMIT (limit + 1)
+    if (!filter.metaFilter) {
+      const where = [...baseWhere];
+      const params = [...baseParams];
+      if (cursorState) {
+        where.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
+        params.push(cursorState.updatedAt, cursorState.updatedAt, cursorState.id);
+      }
+      params.push(limit + 1);
+      const sql = `SELECT * FROM entries WHERE ${where.join(" AND ")} ORDER BY updated_at DESC, id DESC LIMIT ?`;
+      const rows = this.withBusyRetry(() => this.db.prepare(sql).all(...params)) as unknown as RawEntryRow[];
+      const hasMore = rows.length > limit;
+      const items = (hasMore ? rows.slice(0, limit) : rows).map(toEntry);
+      const last = items[items.length - 1];
+      return {
+        items,
+        nextCursor: hasMore && last ? encodeCursor(last.updatedAt, last.id) : null,
+      };
+    }
+
+    // Bounded keyset-chunked scan when metaFilter is present (avoids unbounded memory materialization)
+    const chunkSize = Math.max(limit * 2, 100);
     const matched: EntryRecord[] = [];
-    for (const row of rows) {
-      const entry = toEntry(row);
-      if (normTag && !entry.tags.includes(normTag)) continue;
-      if (filter.metaFilter && !jsonbContains(entry.meta, filter.metaFilter)) continue;
-      matched.push(entry);
-      if (matched.length > limit) break;
+    while (matched.length <= limit) {
+      const where = [...baseWhere];
+      const params = [...baseParams];
+      if (cursorState) {
+        where.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
+        params.push(cursorState.updatedAt, cursorState.updatedAt, cursorState.id);
+      }
+      params.push(chunkSize);
+      const sql = `SELECT * FROM entries WHERE ${where.join(" AND ")} ORDER BY updated_at DESC, id DESC LIMIT ?`;
+      const chunk = this.withBusyRetry(() => this.db.prepare(sql).all(...params)) as unknown as RawEntryRow[];
+      if (chunk.length === 0) break;
+
+      for (const row of chunk) {
+        const entry = toEntry(row);
+        if (jsonbContains(entry.meta, filter.metaFilter)) {
+          matched.push(entry);
+          if (matched.length > limit) break;
+        }
+      }
+      if (chunk.length < chunkSize) break;
+      const lastRow = chunk[chunk.length - 1]!;
+      cursorState = { updatedAt: lastRow.updated_at, id: lastRow.id };
     }
 
     const hasMore = matched.length > limit;
@@ -734,6 +770,7 @@ export class SqliteDriver implements StorageDriver {
   async searchFiles(params: SearchFilesParams): Promise<SearchHit[]> {
     const q = params.query.trim();
     if (!q) return [];
+    if (params.namespaces !== null && params.namespaces.length === 0) return [];
     const limit = Math.min(200, Math.max(1, params.limit));
     const normTag = params.tag?.trim().toLowerCase();
 
@@ -1000,97 +1037,113 @@ export class SqliteDriver implements StorageDriver {
       where.push("namespace = ?");
       params.push(filter.namespace);
     }
-    const entryRows = this.withBusyRetry(() =>
-      this.db
-        .prepare(`SELECT * FROM entries ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY tenant, namespace, id`)
-        .all(...params),
-    ) as unknown as RawEntryRow[];
 
-    for (const er of entryRows) {
-      const e = toEntry(er);
-      const fRows = this.withBusyRetry(() =>
-        this.db
-          .prepare("SELECT * FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? ORDER BY filename")
-          .all(e.tenant, e.namespace, e.id),
-      ) as unknown as RawFileRow[];
-
-      const files: ExportFileRow[] = fRows.map((fr) => {
-        const sRows = this.withBusyRetry(() =>
-          this.db
-            .prepare(
-              `SELECT * FROM snapshots
-               WHERE tenant = ? AND namespace = ? AND entry_id = ? AND filename = ?
-               ORDER BY revision ASC`,
-            )
-            .all(e.tenant, e.namespace, e.id, fr.filename),
-        ) as unknown as RawSnapshotRow[];
-        const snapshots: ExportSnapshotRow[] = sRows.map((sr) => ({
-          revision: sr.revision,
-          body: sr.body,
-          lines: sr.lines,
-          bytes: sr.bytes,
-          createdAt: sr.created_at,
-          updatedAt: sr.updated_at,
-          createdBy: sr.created_by,
-          updatedBy: sr.updated_by,
-        }));
-        return {
-          filename: fr.filename,
-          body: fr.body,
-          revision: fr.revision,
-          lines: fr.lines,
-          bytes: fr.bytes,
-          nextSeq: fr.next_seq,
-          deletedAt: fr.deleted_at,
-          createdAt: fr.created_at,
-          updatedAt: fr.updated_at,
-          createdBy: fr.created_by,
-          updatedBy: fr.updated_by,
-          snapshots,
-        };
-      });
-
-      const row: ExportEntryRow = {
-        kind: "entry",
-        tenant: e.tenant,
-        namespace: e.namespace,
-        id: e.id,
-        title: e.title,
-        archived: e.archived,
-        tags: e.tags,
-        meta: e.meta,
-        revision: e.revision,
-        deletedAt: e.deletedAt,
-        createdAt: e.createdAt,
-        updatedAt: e.updatedAt,
-        createdBy: e.createdBy,
-        updatedBy: e.updatedBy,
-        files,
-      };
-      yield row;
+    // Hold a consistent WAL read snapshot across entries, files, snapshots, and tokens
+    const startedReadTx = !this.inTx;
+    if (startedReadTx) {
+      this.withBusyRetry(() => this.db.exec("BEGIN DEFERRED;"));
     }
+    try {
+      const entryRows = this.withBusyRetry(() =>
+        this.db
+          .prepare(`SELECT * FROM entries ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY tenant, namespace, id`)
+          .all(...params),
+      ) as unknown as RawEntryRow[];
 
-    if (filter?.includeTokens) {
-      const tWhere = filter.tenant ? "WHERE tenant = ?" : "";
-      const tParams = filter.tenant ? [filter.tenant] : [];
-      const tRows = this.withBusyRetry(() =>
-        this.db.prepare(`SELECT * FROM tokens ${tWhere} ORDER BY id`).all(...tParams),
-      ) as unknown as RawTokenRow[];
-      for (const tr of tRows) {
-        const row: ExportTokenRow = {
-          kind: "token",
-          id: tr.id,
-          tokenHash: tr.token_hash,
-          tenant: tr.tenant,
-          actor: tr.actor,
-          scope: tr.scope,
-          namespaces: tr.namespaces_json ? (JSON.parse(tr.namespaces_json) as string[]) : null,
-          label: tr.label,
-          createdAt: tr.created_at,
-          expiresAt: tr.expires_at,
-          revokedAt: tr.revoked_at,
+      for (const er of entryRows) {
+        const e = toEntry(er);
+        const fRows = this.withBusyRetry(() =>
+          this.db
+            .prepare("SELECT * FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? ORDER BY filename")
+            .all(e.tenant, e.namespace, e.id),
+        ) as unknown as RawFileRow[];
+
+        const files: ExportFileRow[] = fRows.map((fr) => {
+          const sRows = this.withBusyRetry(() =>
+            this.db
+              .prepare(
+                `SELECT * FROM snapshots
+                 WHERE tenant = ? AND namespace = ? AND entry_id = ? AND filename = ?
+                 ORDER BY revision ASC`,
+              )
+              .all(e.tenant, e.namespace, e.id, fr.filename),
+          ) as unknown as RawSnapshotRow[];
+          const snapshots: ExportSnapshotRow[] = sRows.map((sr) => ({
+            revision: sr.revision,
+            body: sr.body,
+            lines: sr.lines,
+            bytes: sr.bytes,
+            createdAt: sr.created_at,
+            updatedAt: sr.updated_at,
+            createdBy: sr.created_by,
+            updatedBy: sr.updated_by,
+          }));
+          return {
+            filename: fr.filename,
+            body: fr.body,
+            revision: fr.revision,
+            lines: fr.lines,
+            bytes: fr.bytes,
+            nextSeq: fr.next_seq,
+            deletedAt: fr.deleted_at,
+            createdAt: fr.created_at,
+            updatedAt: fr.updated_at,
+            createdBy: fr.created_by,
+            updatedBy: fr.updated_by,
+            snapshots,
+          };
+        });
+
+        const row: ExportEntryRow = {
+          kind: "entry",
+          tenant: e.tenant,
+          namespace: e.namespace,
+          id: e.id,
+          title: e.title,
+          archived: e.archived,
+          tags: e.tags,
+          meta: e.meta,
+          revision: e.revision,
+          deletedAt: e.deletedAt,
+          createdAt: e.createdAt,
+          updatedAt: e.updatedAt,
+          createdBy: e.createdBy,
+          updatedBy: e.updatedBy,
+          files,
         };
         yield row;
+      }
+
+      if (filter?.includeTokens) {
+        const tWhere = filter.tenant ? "WHERE tenant = ?" : "";
+        const tParams = filter.tenant ? [filter.tenant] : [];
+        const tRows = this.withBusyRetry(() =>
+          this.db.prepare(`SELECT * FROM tokens ${tWhere} ORDER BY id`).all(...tParams),
+        ) as unknown as RawTokenRow[];
+        for (const tr of tRows) {
+          const row: ExportTokenRow = {
+            kind: "token",
+            id: tr.id,
+            tokenHash: tr.token_hash,
+            tenant: tr.tenant,
+            actor: tr.actor,
+            scope: tr.scope,
+            namespaces: tr.namespaces_json ? (JSON.parse(tr.namespaces_json) as string[]) : null,
+            label: tr.label,
+            createdAt: tr.created_at,
+            expiresAt: tr.expires_at,
+            revokedAt: tr.revoked_at,
+          };
+          yield row;
+        }
+      }
+    } finally {
+      if (startedReadTx) {
+        try {
+          this.db.exec("ROLLBACK;");
+        } catch {
+          // Ignore if already ended
+        }
       }
     }
   }
@@ -1103,10 +1156,6 @@ export class SqliteDriver implements StorageDriver {
   ): Promise<ImportReport> {
     const dryRun = Boolean(opts.dryRun);
     const skipExisting = Boolean(opts.skipExisting);
-    const collected: ExportRow[] = [];
-    for await (const row of rows) {
-      collected.push(row);
-    }
 
     const report: ImportReport = {
       dryRun,
@@ -1119,7 +1168,7 @@ export class SqliteDriver implements StorageDriver {
     };
 
     if (dryRun) {
-      for (const row of collected) {
+      for await (const row of rows) {
         if (row.kind === "entry") {
           const exists = await this.getEntry(row.tenant, row.namespace, row.id, true);
           if (exists && skipExisting) {
@@ -1138,8 +1187,9 @@ export class SqliteDriver implements StorageDriver {
       return report;
     }
 
+    // Stream directly inside a single atomic transaction (O(1) memory overhead)
     await this.withTransaction(async () => {
-      for (const row of collected) {
+      for await (const row of rows) {
         if (row.kind === "entry") {
           const exists = await this.getEntry(row.tenant, row.namespace, row.id, true);
           if (exists) {

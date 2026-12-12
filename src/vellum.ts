@@ -60,7 +60,9 @@ import {
   validateBody,
   validateEntryId,
   validateExpectedRevision,
+  validateExportRow,
   validateFilename,
+  validateIsoTimestamp,
   validateMetaObject,
   validateNamespace,
   validateTenant,
@@ -113,8 +115,15 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
       const archived = Boolean(input.archived);
       const nowIso = rt.clock().toISOString();
 
+      const seenInitialFiles = new Set<string>();
       const preparedFiles = (input.initialFiles ?? []).map((f) => {
         const filename = validateFilename(f.filename);
+        if (seenInitialFiles.has(filename)) {
+          throw new VellumError("INVALID_INPUT", `Duplicate filename '${filename}' in initialFiles`, {
+            field: "initialFiles",
+          });
+        }
+        seenInitialFiles.add(filename);
         const checked = validateBody(f.body, nsConfig);
         return { filename, ...checked };
       });
@@ -292,7 +301,11 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
       validateActorContext(actor);
       assertNamespaceAllowed(actor, namespace);
       if (filter.metaFilter !== undefined) validateMetaObject(filter.metaFilter, "metaFilter");
-      return ops.listEntries(actor.tenant, namespace, filter);
+      const normalizedFilter: ListEntriesFilter =
+        filter.updatedSince !== undefined
+          ? { ...filter, updatedSince: validateIsoTimestamp(filter.updatedSince, "updatedSince") }
+          : filter;
+      return ops.listEntries(actor.tenant, namespace, normalizedFilter);
     },
 
     async listFiles(actor: ActorContext, entryId: string, opts?: { includeDeleted?: boolean }): Promise<FileMetaRecord[]> {
@@ -843,6 +856,9 @@ function createSearchFn(rt: SharedRuntime, ops: DriverOps) {
     let targetNamespaces: string[] | null = null;
     if (options.namespace !== undefined) {
       const requested = Array.isArray(options.namespace) ? [...options.namespace] : [options.namespace];
+      if (requested.length === 0) {
+        throw new VellumError("INVALID_INPUT", "namespace array must not be empty", { field: "namespace" });
+      }
       for (const ns of requested) {
         validateNamespace(ns);
         assertNamespaceAllowed(actor, ns);
@@ -1035,8 +1051,13 @@ export async function openVellum(options: VellumOptions): Promise<Vellum> {
       rows: AsyncIterable<ExportRow> | Iterable<ExportRow>,
       opts: ImportOptions = {},
     ): Promise<ImportReport> {
+      async function* validatedStream(): AsyncIterable<ExportRow> {
+        for await (const raw of rows) {
+          yield validateExportRow(raw, rt.namespaces);
+        }
+      }
       return driver.importRows(
-        rows,
+        validatedStream(),
         opts,
         (ns) => Boolean(rt.namespaces[ns]?.uniqueTitle),
         (fields) => rt.search.tokenizeForIndex(fields),

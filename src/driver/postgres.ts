@@ -573,6 +573,7 @@ class PgOps implements DriverOps {
   async searchFiles(params: SearchFilesParams): Promise<SearchHit[]> {
     const q = params.query.trim();
     if (!q) return [];
+    if (params.namespaces !== null && params.namespaces.length === 0) return [];
     const limit = Math.min(200, Math.max(1, params.limit));
     const normTag = params.tag?.trim().toLowerCase();
 
@@ -1031,91 +1032,103 @@ export class PostgresDriver implements StorageDriver {
       where.push(`namespace = $${p++}`);
       values.push(filter.namespace);
     }
-    const entryRes = await this.pool.query<PgEntryRow>(
-      `SELECT * FROM ${this.t("entries")} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY tenant, namespace, id`,
-      values,
-    );
 
-    for (const er of entryRes.rows) {
-      const e = toEntry(er);
-      const fRes = await this.pool.query<PgFileRow>(
-        `SELECT * FROM ${this.t("files")} WHERE tenant = $1 AND namespace = $2 AND entry_id = $3 ORDER BY filename`,
-        [e.tenant, e.namespace, e.id],
+    // Hold a single REPEATABLE READ READ ONLY MVCC snapshot across entries, files, snapshots, and tokens
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const entryRes = await client.query<PgEntryRow>(
+        `SELECT * FROM ${this.t("entries")} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY tenant, namespace, id`,
+        values,
       );
-      const files: ExportFileRow[] = [];
-      for (const fr of fRes.rows) {
-        const sRes = await this.pool.query<PgSnapshotRow>(
-          `SELECT * FROM ${this.t("snapshots")}
-           WHERE tenant = $1 AND namespace = $2 AND entry_id = $3 AND filename = $4
-           ORDER BY revision ASC`,
-          [e.tenant, e.namespace, e.id, fr.filename],
+
+      for (const er of entryRes.rows) {
+        const e = toEntry(er);
+        const fRes = await client.query<PgFileRow>(
+          `SELECT * FROM ${this.t("files")} WHERE tenant = $1 AND namespace = $2 AND entry_id = $3 ORDER BY filename`,
+          [e.tenant, e.namespace, e.id],
         );
-        const snapshots: ExportSnapshotRow[] = sRes.rows.map((sr) => ({
-          revision: Number(sr.revision),
-          body: sr.body,
-          lines: Number(sr.lines),
-          bytes: Number(sr.bytes),
-          createdAt: toIso(sr.created_at),
-          updatedAt: toIso(sr.updated_at),
-          createdBy: sr.created_by,
-          updatedBy: sr.updated_by,
-        }));
-        files.push({
-          filename: fr.filename,
-          body: fr.body,
-          revision: Number(fr.revision),
-          lines: Number(fr.lines),
-          bytes: Number(fr.bytes),
-          nextSeq: Number(fr.next_seq),
-          deletedAt: toIsoNullable(fr.deleted_at),
-          createdAt: toIso(fr.created_at),
-          updatedAt: toIso(fr.updated_at),
-          createdBy: fr.created_by,
-          updatedBy: fr.updated_by,
-          snapshots,
-        });
-      }
+        const files: ExportFileRow[] = [];
+        for (const fr of fRes.rows) {
+          const sRes = await client.query<PgSnapshotRow>(
+            `SELECT * FROM ${this.t("snapshots")}
+             WHERE tenant = $1 AND namespace = $2 AND entry_id = $3 AND filename = $4
+             ORDER BY revision ASC`,
+            [e.tenant, e.namespace, e.id, fr.filename],
+          );
+          const snapshots: ExportSnapshotRow[] = sRes.rows.map((sr) => ({
+            revision: Number(sr.revision),
+            body: sr.body,
+            lines: Number(sr.lines),
+            bytes: Number(sr.bytes),
+            createdAt: toIso(sr.created_at),
+            updatedAt: toIso(sr.updated_at),
+            createdBy: sr.created_by,
+            updatedBy: sr.updated_by,
+          }));
+          files.push({
+            filename: fr.filename,
+            body: fr.body,
+            revision: Number(fr.revision),
+            lines: Number(fr.lines),
+            bytes: Number(fr.bytes),
+            nextSeq: Number(fr.next_seq),
+            deletedAt: toIsoNullable(fr.deleted_at),
+            createdAt: toIso(fr.created_at),
+            updatedAt: toIso(fr.updated_at),
+            createdBy: fr.created_by,
+            updatedBy: fr.updated_by,
+            snapshots,
+          });
+        }
 
-      const row: ExportEntryRow = {
-        kind: "entry",
-        tenant: e.tenant,
-        namespace: e.namespace,
-        id: e.id,
-        title: e.title,
-        archived: e.archived,
-        tags: e.tags,
-        meta: e.meta,
-        revision: e.revision,
-        deletedAt: e.deletedAt,
-        createdAt: e.createdAt,
-        updatedAt: e.updatedAt,
-        createdBy: e.createdBy,
-        updatedBy: e.updatedBy,
-        files,
-      };
-      yield row;
-    }
-
-    if (filter?.includeTokens) {
-      const tWhere = filter.tenant ? "WHERE tenant = $1" : "";
-      const tVals = filter.tenant ? [filter.tenant] : [];
-      const tRes = await this.pool.query<PgTokenRow>(`SELECT * FROM ${this.t("tokens")} ${tWhere} ORDER BY id`, tVals);
-      for (const tr of tRes.rows) {
-        const row: ExportTokenRow = {
-          kind: "token",
-          id: tr.id,
-          tokenHash: tr.token_hash,
-          tenant: tr.tenant,
-          actor: tr.actor,
-          scope: tr.scope,
-          namespaces: tr.namespaces,
-          label: tr.label,
-          createdAt: toIso(tr.created_at),
-          expiresAt: toIsoNullable(tr.expires_at),
-          revokedAt: toIsoNullable(tr.revoked_at),
+        const row: ExportEntryRow = {
+          kind: "entry",
+          tenant: e.tenant,
+          namespace: e.namespace,
+          id: e.id,
+          title: e.title,
+          archived: e.archived,
+          tags: e.tags,
+          meta: e.meta,
+          revision: e.revision,
+          deletedAt: e.deletedAt,
+          createdAt: e.createdAt,
+          updatedAt: e.updatedAt,
+          createdBy: e.createdBy,
+          updatedBy: e.updatedBy,
+          files,
         };
         yield row;
       }
+
+      if (filter?.includeTokens) {
+        const tWhere = filter.tenant ? "WHERE tenant = $1" : "";
+        const tVals = filter.tenant ? [filter.tenant] : [];
+        const tRes = await client.query<PgTokenRow>(`SELECT * FROM ${this.t("tokens")} ${tWhere} ORDER BY id`, tVals);
+        for (const tr of tRes.rows) {
+          const row: ExportTokenRow = {
+            kind: "token",
+            id: tr.id,
+            tokenHash: tr.token_hash,
+            tenant: tr.tenant,
+            actor: tr.actor,
+            scope: tr.scope,
+            namespaces: tr.namespaces,
+            label: tr.label,
+            createdAt: toIso(tr.created_at),
+            expiresAt: toIsoNullable(tr.expires_at),
+            revokedAt: toIsoNullable(tr.revoked_at),
+          };
+          yield row;
+        }
+      }
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
     }
   }
 
@@ -1127,10 +1140,6 @@ export class PostgresDriver implements StorageDriver {
   ): Promise<ImportReport> {
     const dryRun = Boolean(opts.dryRun);
     const skipExisting = Boolean(opts.skipExisting);
-    const collected: ExportRow[] = [];
-    for await (const row of rows) {
-      collected.push(row);
-    }
 
     const report: ImportReport = {
       dryRun,
@@ -1143,7 +1152,7 @@ export class PostgresDriver implements StorageDriver {
     };
 
     if (dryRun) {
-      for (const row of collected) {
+      for await (const row of rows) {
         if (row.kind === "entry") {
           const exists = await this.getEntry(row.tenant, row.namespace, row.id, true);
           if (exists && skipExisting) report.entriesSkipped += 1;
@@ -1161,12 +1170,13 @@ export class PostgresDriver implements StorageDriver {
       return report;
     }
 
+    // Stream directly inside a single atomic transaction (O(1) memory overhead)
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
       const txOps = new PgOps((text, values) => client.query(text, values), this.schema, true);
 
-      for (const row of collected) {
+      for await (const row of rows) {
         if (row.kind === "entry") {
           const exists = await txOps.getEntry(row.tenant, row.namespace, row.id, true);
           if (exists) {
