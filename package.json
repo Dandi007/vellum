@@ -1,6 +1,6 @@
 {
   "name": "@dandi007/vellum",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Embedded versioned, multi-tenant document engine for AI-native products (SQLite & PostgreSQL)",
   "license": "MIT",
   "type": "module",

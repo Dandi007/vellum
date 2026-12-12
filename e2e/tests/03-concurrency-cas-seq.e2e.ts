@@ -68,6 +68,52 @@ for (const driver of activeDrivers()) {
       }
     });
 
+    it("serializes independent transactions triggered asynchronously while another transaction is suspended mid-flight", async () => {
+      ctx = await createIsolatedDriver(driver, { prefix: "conc_interleave" });
+      const cases = ctx.vellum.entries("case");
+      const actorA = actorOf("acme", "agent:a", "write");
+      const actorB = actorOf("acme", "agent:b", "write");
+
+      const { entry } = await cases.createEntry(actorA, {
+        title: "Interleaved CAS Case",
+        initialFiles: [{ filename: "index.md", body: "v1" }],
+      });
+
+      let releaseA!: () => void;
+      const aInFlight = new Promise<void>((resolve) => {
+        releaseA = resolve;
+      });
+
+      const txA = ctx.vellum.withTransaction(async (tx) => {
+        const cur = await tx.entries("case").readFile(actorA, entry.id, "index.md");
+        expect(cur.revision).toBe(1);
+        releaseA();
+        // Suspend inside active write transaction so independent Request B starts mid-flight
+        await new Promise((r) => setTimeout(r, 40));
+        return tx.entries("case").writeFile(actorA, entry.id, "index.md", {
+          expectedRevision: 1,
+          body: "written by A",
+        });
+      });
+
+      await aInFlight;
+      // Independent request B arrives while A holds the transaction open
+      const reqB = cases.writeFile(actorB, entry.id, "index.md", {
+        expectedRevision: 1,
+        body: "written by B",
+      });
+
+      const [resA, resB] = await Promise.allSettled([txA, reqB]);
+      expect(resA.status).toBe("fulfilled");
+      expect(resB.status).toBe("rejected");
+      expect((resB as PromiseRejectedResult).reason).toBeInstanceOf(VellumError);
+      expect(((resB as PromiseRejectedResult).reason as VellumError).code).toBe("REVISION_CONFLICT");
+
+      const finalFile = await cases.readFile(actorA, entry.id, "index.md");
+      expect(finalFile.revision).toBe(2);
+      expect(finalFile.body).toBe("written by A");
+    });
+
     it("allocates strictly contiguous 1..16 sequences under 16 concurrent appendFile calls", async () => {
       ctx = await createIsolatedDriver(driver, { prefix: "conc_seq" });
       const cases = ctx.vellum.entries("case");
