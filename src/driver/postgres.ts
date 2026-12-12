@@ -192,6 +192,24 @@ function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+/**
+ * PostgreSQL's `tsvector` enforces a hard 1 MiB (1,048,575 byte) payload limit (including lexeme
+ * strings and position arrays) and drops single lexemes > 2047 bytes. Cap tokenized text safely
+ * below the threshold while preserving the full unmodified body in `files.body` and `snapshots.body`.
+ */
+function capForTsVector(text: string, maxBytes = 384 * 1024): string {
+  if (!text) return "";
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  const sliced = buf.subarray(0, end).toString("utf8");
+  const lastSpace = sliced.lastIndexOf(" ");
+  return lastSpace > 0 ? sliced.slice(0, lastSpace) : sliced;
+}
+
 function isPgUniqueViolation(err: unknown): { code?: string; constraint?: string } | null {
   if (typeof err === "object" && err !== null && "code" in err && (err as { code?: string }).code === "23505") {
     return err as { code?: string; constraint?: string };
@@ -323,7 +341,15 @@ class PgOps implements DriverOps {
              setweight(to_tsvector('simple', $2), 'B') ||
              setweight(to_tsvector('simple', $3), 'C')
            WHERE tenant = $4 AND namespace = $5 AND entry_id = $6 AND filename = $7 AND deleted_at IS NULL`,
-          [rf.tokenized.title, rf.tokenized.tags, rf.tokenized.body, entry.tenant, entry.namespace, entry.id, rf.filename],
+          [
+            capForTsVector(rf.tokenized.title, 32 * 1024),
+            capForTsVector(rf.tokenized.tags, 32 * 1024),
+            capForTsVector(rf.tokenized.body),
+            entry.tenant,
+            entry.namespace,
+            entry.id,
+            rf.filename,
+          ],
         );
       }
     }
@@ -466,9 +492,9 @@ class PgOps implements DriverOps {
         file.lines,
         file.bytes,
         file.nextSeq,
-        tokenized.title,
-        tokenized.tags,
-        tokenized.body,
+        capForTsVector(tokenized.title, 32 * 1024),
+        capForTsVector(tokenized.tags, 32 * 1024),
+        capForTsVector(tokenized.body),
         file.createdAt,
         file.updatedAt,
         file.createdBy,
@@ -945,7 +971,15 @@ export class PostgresDriver implements StorageDriver {
              setweight(to_tsvector('simple', $2), 'B') ||
              setweight(to_tsvector('simple', $3), 'C')
            WHERE tenant = $4 AND namespace = $5 AND entry_id = $6 AND filename = $7`,
-          [tok.title, tok.tags, tok.body, r.tenant, r.namespace, r.entry_id, r.filename],
+          [
+            capForTsVector(tok.title, 32 * 1024),
+            capForTsVector(tok.tags, 32 * 1024),
+            capForTsVector(tok.body),
+            r.tenant,
+            r.namespace,
+            r.entry_id,
+            r.filename,
+          ],
         );
       }
       await client.query("COMMIT");
@@ -1236,9 +1270,9 @@ export class PostgresDriver implements StorageDriver {
                     f.bytes,
                     f.nextSeq,
                     f.deletedAt,
-                    tok.title,
-                    tok.tags,
-                    tok.body,
+                    capForTsVector(tok.title, 32 * 1024),
+                    capForTsVector(tok.tags, 32 * 1024),
+                    capForTsVector(tok.body),
                     f.createdAt,
                     f.updatedAt,
                     f.createdBy,
