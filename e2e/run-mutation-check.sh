@@ -16,15 +16,16 @@ fi
 
 # Define targeted mutants: <name>|<relative_file>|<search_regex>|<replace_expr>|<drivers>|<e2e_target_tests>
 MUTANTS=(
-  "inv1-bypass-readonly-scope|src/vellum.ts|actor\\.scope !== \"write\"|false|sqlite,postgres|tests/04-multitenant-namespace-tokens.e2e.ts"
-  "inv1-bypass-namespace-allowlist|src/vellum.ts|!actor\\.namespaces\\.includes\\(namespace\\)|false|sqlite,postgres|tests/04-multitenant-namespace-tokens.e2e.ts"
-  "inv2-bypass-entry-cas|src/vellum.ts|existing\\.revision !== input\\.expectedRevision|false|sqlite,postgres|tests/01-dual-api-crud.e2e.ts"
-  "inv2-bypass-file-cas|src/vellum.ts|existing\\.revision !== input\\.expectedRevision|false|sqlite,postgres|tests/01-dual-api-crud.e2e.ts"
-  "inv4-clear-archive-on-file-write|src/driver/sqlite.ts|SET updated_at = \\?, updated_by = \\? WHERE tenant = \\? AND namespace = \\? AND id = \\?|SET updated_at = ?, updated_by = ?, archived = 0 WHERE tenant = ? AND namespace = ? AND id = ?|sqlite|tests/02-invariants-title-maintenance.e2e.ts"
-  "inv4-pg-clear-archive-on-file-write|src/driver/postgres.ts|SET updated_at = \\$1, updated_by = \\$2 WHERE tenant = \\$3 AND namespace = \\$4 AND id = \\$5|SET updated_at = $1, updated_by = $2, archived = false WHERE tenant = $3 AND namespace = $4 AND id = $5|postgres|tests/02-invariants-title-maintenance.e2e.ts"
-  "inv4-maintenance-refreshes-updated-at|src/vellum.ts|if \\(!input\\.maintenance\\)|if (true)|sqlite,postgres|tests/02-invariants-title-maintenance.e2e.ts"
-  "tenant-drop-sqlite-search-filter|src/driver/sqlite.ts|AND f\\.tenant = \\?|AND (f.tenant = ? OR 1 = 1)|sqlite|tests/04-multitenant-namespace-tokens.e2e.ts"
-  "tenant-drop-pg-search-filter|src/driver/postgres.ts|AND f\\.tenant = \\$1|AND (f.tenant = $1 OR true)|postgres|tests/04-multitenant-namespace-tokens.e2e.ts"
+  'inv1-bypass-readonly-scope|src/vellum.ts|actor\.scope !== "write"|false|sqlite,postgres|tests/04-multitenant-namespace-tokens.e2e.ts'
+  'inv1-bypass-namespace-allowlist|src/vellum.ts|!actor\.namespaces\.includes\(namespace\)|false|sqlite,postgres|tests/04-multitenant-namespace-tokens.e2e.ts'
+  'inv2-bypass-entry-cas|src/vellum.ts|existing\.revision !== input\.expectedRevision|false|sqlite,postgres|tests/01-dual-api-crud.e2e.ts'
+  'inv2-bypass-file-cas|src/vellum.ts|input\.expectedRevision === undefined \|\| existing\.revision !== input\.expectedRevision|false|sqlite,postgres|tests/01-dual-api-crud.e2e.ts'
+  'inv2-bypass-unique-title|src/vellum.ts|const uniqueTitle = Boolean\(nsConfig\?\.uniqueTitle\);|const uniqueTitle = false;|sqlite,postgres|tests/02-invariants-title-maintenance.e2e.ts'
+  'inv4-clear-archive-on-file-write|src/driver/sqlite.ts|SET updated_at = \?, updated_by = \? WHERE tenant = \? AND namespace = \? AND id = \?|SET updated_at = ?, updated_by = ?, archived = 0 WHERE tenant = ? AND namespace = ? AND id = ?|sqlite|tests/02-invariants-title-maintenance.e2e.ts'
+  'inv4-pg-clear-archive-on-file-write|src/driver/postgres.ts|SET updated_at = \$1, updated_by = \$2 WHERE tenant = \$3 AND namespace = \$4 AND id = \$5|SET updated_at = $1, updated_by = $2, archived = false WHERE tenant = $3 AND namespace = $4 AND id = $5|postgres|tests/02-invariants-title-maintenance.e2e.ts'
+  'inv4-maintenance-refreshes-updated-at|src/vellum.ts|if \(!input\.maintenance\)|if (true)|sqlite,postgres|tests/02-invariants-title-maintenance.e2e.ts'
+  'tenant-drop-sqlite-search-filter|src/driver/sqlite.ts|AND f\.tenant = \?|AND (f.tenant = ? OR 1 = 1)|sqlite|tests/04-multitenant-namespace-tokens.e2e.ts'
+  'tenant-drop-pg-search-filter|src/driver/postgres.ts|AND f\.tenant = \$1|AND (f.tenant = $1 OR true)|postgres|tests/04-multitenant-namespace-tokens.e2e.ts'
 )
 
 # Step 0: Verify unmutated baseline passes cleanly on both drivers first
@@ -74,7 +75,7 @@ for spec in "${MUTANTS[@]}"; do
     const src = fs.readFileSync(file, "utf8");
     const re = new RegExp(pattern);
     if (!re.test(src)) { process.stdout.write("0"); process.exit(0); }
-    fs.writeFileSync(file, src.replace(re, repl), "utf8");
+    fs.writeFileSync(file, src.replace(re, () => repl), "utf8");
     process.stdout.write("1");
   ' "${target}" "${search_re}" "${replace_str}")"
 
