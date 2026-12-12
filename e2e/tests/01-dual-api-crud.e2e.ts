@@ -248,6 +248,18 @@ for (const driver of activeDrivers()) {
 
       const crlfReceipt = await tiny.writeFile(actor, entry.id, "crlf.md", { body: "a\r\nb\r\n" });
       expect(crlfReceipt.bytes).toBe(6);
+
+      // Delete + recreate by a second actor must refresh createdBy/createdAt to match snapshot
+      const actor2 = actorOf("acme", "agent:beta", "write");
+      await tiny.writeFile(actor, entry.id, "reborn.md", { body: "v1" });
+      await tiny.deleteFile(actor, entry.id, "reborn.md", { expectedRevision: 1 });
+      const r2 = await tiny.writeFile(actor2, entry.id, "reborn.md", { body: "v2" });
+      expect(r2.revision).toBe(2);
+      const liveReborn = await tiny.readFile(actor2, entry.id, "reborn.md");
+      const snapReborn = await tiny.readFile(actor2, entry.id, "reborn.md", { atRevision: 2 });
+      expect(liveReborn.createdBy).toBe("agent:beta");
+      expect(liveReborn.createdBy).toBe(snapReborn.createdBy);
+      expect(liveReborn.createdAt).toBe(snapReborn.createdAt);
       const readCrlf = await tiny.readFile(actor, entry.id, "crlf.md");
       expect(readCrlf.body).toBe("a\r\nb\r\n");
     });
