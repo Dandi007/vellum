@@ -260,6 +260,26 @@ for (const driver of activeDrivers()) {
       expect(liveReborn.createdBy).toBe("agent:beta");
       expect(liveReborn.createdBy).toBe(snapReborn.createdBy);
       expect(liveReborn.createdAt).toBe(snapReborn.createdAt);
+
+      // Oversized body (> 1 MiB when namespace allows it) must store losslessly and not overflow PostgreSQL tsvector
+      const bigCtx = await createIsolatedDriver(driver, {
+        prefix: "big_tsv",
+        namespaces: { big: { maxBodyBytes: 4 * 1024 * 1024 } },
+      });
+      try {
+        const bigNs = bigCtx.vellum.entries("big");
+        const { entry: bigEntry } = await bigNs.createEntry(actor, { title: "Large Document" });
+        const largeBody = "凤凰架构关键词\n" + "分布式系统设计日志条目内容重复片段 ".repeat(60_000);
+        expect(Buffer.byteLength(largeBody, "utf8")).toBeGreaterThan(1_500_000);
+        const bigReceipt = await bigNs.writeFile(actor, bigEntry.id, "dump.log", { body: largeBody });
+        expect(bigReceipt.bytes).toBe(Buffer.byteLength(largeBody, "utf8"));
+        const readBig = await bigNs.readFile(actor, bigEntry.id, "dump.log", { maxLines: 1e9, maxBytes: 1e9 });
+        expect(readBig.body).toBe(largeBody);
+        const bigHits = await bigCtx.vellum.search(actor, { namespace: "big", query: "凤凰架构关键词" });
+        expect(bigHits.items.some((h) => h.entryId === bigEntry.id)).toBe(true);
+      } finally {
+        await bigCtx.cleanup();
+      }
       const readCrlf = await tiny.readFile(actor, entry.id, "crlf.md");
       expect(readCrlf.body).toBe("a\r\nb\r\n");
     });
