@@ -37,7 +37,7 @@ cat > "${MUTANTS_JSON}" <<'JSON'
     "name": "inv2-bypass-entry-cas",
     "file": "src/vellum.ts",
     "pattern": "existing\\.revision !== input\\.expectedRevision",
-    "replace": "false",
+    "replace": "existing.revision !== existing.revision",
     "drivers": ["sqlite", "postgres"],
     "test": "tests/01-dual-api-crud.e2e.ts"
   },
@@ -45,7 +45,7 @@ cat > "${MUTANTS_JSON}" <<'JSON'
     "name": "inv2-bypass-file-cas",
     "file": "src/vellum.ts",
     "pattern": "input\\.expectedRevision === undefined \\|\\| existing\\.revision !== input\\.expectedRevision",
-    "replace": "false",
+    "replace": "existing.revision !== existing.revision",
     "drivers": ["sqlite", "postgres"],
     "test": "tests/01-dual-api-crud.e2e.ts"
   },
