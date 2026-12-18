@@ -49,10 +49,14 @@ export VELLUM_E2E_IMAGE="${E2E_IMAGE}"
 
 # Forward optional proxy / npm registry to docker build ONLY (runtime containers stay on internal: true isolated network).
 BUILD_ARGS=()
-if [[ -n "${NPM_REGISTRY:-}" ]]; then
+if [[ ${E2E_OFFLINE:-} == 1 ]]; then
+  BUILD_ARGS+=(--network=none --pull=false --build-arg OFFLINE=1
+    --build-arg MAIN_BASE=nucci/vellum-main:offline --build-arg TEST_BASE=nucci/vellum-tests:offline)
+  export E2E_RUSTFS_IMAGE=nucci/rustfs:0f84a400345d
+elif [[ -n "${NPM_REGISTRY:-}" ]]; then
   BUILD_ARGS+=(--build-arg "NPM_REGISTRY=${NPM_REGISTRY}")
 fi
-if [[ -n "${HTTP_PROXY:-}" || -n "${HTTPS_PROXY:-}" ]]; then
+if [[ ${E2E_OFFLINE:-} != 1 && ( -n "${HTTP_PROXY:-}" || -n "${HTTPS_PROXY:-}" ) ]]; then
   BUILD_ARGS+=(--network=host)
   [[ -n "${HTTP_PROXY:-}" ]] && BUILD_ARGS+=(--build-arg "HTTP_PROXY=${HTTP_PROXY}")
   [[ -n "${HTTPS_PROXY:-}" ]] && BUILD_ARGS+=(--build-arg "HTTPS_PROXY=${HTTPS_PROXY}")

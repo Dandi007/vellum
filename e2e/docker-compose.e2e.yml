@@ -22,7 +22,7 @@ services:
       - e2e-net
 
   rustfs:
-    image: rustfs/rustfs:latest
+    image: ${E2E_RUSTFS_IMAGE:-rustfs/rustfs:latest}
     command: ["/data"]
     environment:
       RUSTFS_ADDRESS: ":9000"
