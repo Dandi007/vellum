@@ -516,6 +516,91 @@ for (const driver of activeDrivers()) {
         "STORAGE_UNAVAILABLE",
       );
       await expectVellumError(cases.readBinaryFile(actor, entry.id, "corrupt-existing.bin"), "NOT_FOUND");
+
+      // Regression 10 (R3 P1-1): Caught Promise.all inside withTransaction MUST drain in-flight createEntry atomically (5/5 files) without partial commit
+      const initialFiles = Array.from({ length: 5 }, (_, i) => ({
+        filename: `batch/f${i + 1}.md`,
+        body: `file-${i + 1}`,
+      }));
+      let batchEntryId = "";
+      await v.withTransaction(async (tx) => {
+        const txCases = tx.entries("case");
+        const createPromise = txCases.createEntry(actor, {
+          title: "Atomic Catch Drain",
+          initialFiles,
+        });
+        try {
+          await Promise.all([
+            createPromise,
+            txCases.writeFile(actor, entry.id, "../bad-path.md", { body: "invalid" }),
+          ]);
+        } catch {
+          // Swallow Promise.all failure and return normally to commit
+        }
+        const created = await createPromise;
+        batchEntryId = created.entry.id;
+      });
+      const batchFiles = await cases.listFiles(actor, batchEntryId);
+      expect(batchFiles).toHaveLength(5);
+
+      // Same scenario where caller does NOT await createPromise before returning from withTransaction: MUST still commit full 5/5 files
+      await v.withTransaction(async (tx) => {
+        const txCases = tx.entries("case");
+        try {
+          await Promise.all([
+            txCases.createEntry(actor, {
+              id: "c-atomic-unawaited",
+              title: "Atomic Unawaited Drain",
+              initialFiles,
+            }),
+            txCases.writeFile(actor, entry.id, "../bad-path-2.md", { body: "invalid" }),
+          ]);
+        } catch {
+          // Swallow and return normally
+        }
+      });
+      const unawaitedFiles = await cases.listFiles(actor, "c-atomic-unawaited");
+      expect(unawaitedFiles).toHaveLength(5);
+
+      // Regression 11 (R3 P1-2b): Paused exportRows() iterator MUST NOT pin root readFile/search/computeDigests to a stale snapshot (INV-6)
+      const iter = v.exportRows({ tenant: "acme", namespace: "case" })[Symbol.asyncIterator]();
+      const firstExported = await iter.next();
+      expect(firstExported.done).toBe(false);
+      try {
+        await cases.writeFile(actor, entry.id, "fresh-during-export.md", { body: "limestone-unique-token" });
+        const freshRead = await cases.readFile(actor, entry.id, "fresh-during-export.md");
+        expect(freshRead.body).toBe("limestone-unique-token");
+        const freshSearch = await v.search(actor, { namespace: "case", query: "limestone-unique-token" });
+        expect(freshSearch.items.some((h) => h.filename === "fresh-during-export.md")).toBe(true);
+        const freshDigests = await v.computeDigests({ tenant: "acme", namespace: "case" });
+        expect(freshDigests.fileDigests[`acme/case/${entry.id}/fresh-during-export.md`]?.revision).toBe(1);
+      } finally {
+        await iter.return?.();
+      }
+
+      // Regression 12 (R3 P1-2a): Same-tick external root read racing an in-memory SQLite transaction MUST NEVER dirty-read uncommitted writes
+      if (driver === "sqlite") {
+        const memRace = await openVellum({ storage: { driver: "sqlite", path: ":memory:" } });
+        try {
+          const memCases = memRace.entries("case");
+          let dirtyCount = 0;
+          for (let i = 0; i < 10; i++) {
+            const raceId = `c-race-${i}`;
+            const txP = memRace
+              .withTransaction(async (tx) => {
+                await tx.entries("case").createEntry(actor, { id: raceId, title: `Race ${i}` });
+                throw new Error("rollback-race");
+              })
+              .catch(() => {});
+            const readP = memCases.getEntry(actor, raceId);
+            const [, observed] = await Promise.all([txP, readP]);
+            if (observed !== null) dirtyCount += 1;
+          }
+          expect(dirtyCount).toBe(0);
+        } finally {
+          await memRace.close();
+        }
+      }
     });
 
     it("returns STORAGE_UNAVAILABLE for binary ops when blobs is unconfigured while text ops keep working", async () => {

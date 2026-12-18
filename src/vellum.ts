@@ -1537,19 +1537,31 @@ export async function openVellum(options: VellumOptions): Promise<Vellum> {
     clock: options.clock ?? (() => new Date()),
   };
 
-  const makeTxSurface = (ops: DriverOps, inTx: boolean): { surface: VellumTx; seal: () => Promise<void> } => {
+  const makeTxSurface = (
+    ops: DriverOps,
+    inTx: boolean,
+  ): { surface: VellumTx; seal: (mode: "commit" | "abort") => Promise<void> } => {
+    let accepting = true;
     let closed = false;
+    let drainingForCommit = false;
+    let hasInFlightError = false;
+    let inFlightError: unknown = undefined;
     let txTail: Promise<void> = Promise.resolve();
     const assertOpen = () => {
       if (closed) {
         throw new VellumError("INVALID_INPUT", "Transaction has already ended");
       }
     };
+    const assertAccepting = () => {
+      if (!accepting || closed) {
+        throw new VellumError("INVALID_INPUT", "Transaction has already ended");
+      }
+    };
     const txControl = inTx
       ? {
-          assertOpen,
+          assertOpen: assertAccepting,
           serialize<T>(fn: () => Promise<T>): Promise<T> {
-            assertOpen();
+            assertAccepting();
             const prev = txTail;
             let release!: () => void;
             txTail = new Promise<void>((resolve) => {
@@ -1557,8 +1569,16 @@ export async function openVellum(options: VellumOptions): Promise<Vellum> {
             });
             return prev.then(async () => {
               try {
-                assertOpen();
-                return await fn();
+                assertAccepting();
+                try {
+                  return await fn();
+                } catch (err) {
+                  if (drainingForCommit && !hasInFlightError) {
+                    hasInFlightError = true;
+                    inFlightError = err;
+                  }
+                  throw err;
+                }
               } finally {
                 release();
               }
@@ -1584,9 +1604,22 @@ export async function openVellum(options: VellumOptions): Promise<Vellum> {
         docs: (ns: string) => createDocumentApi(rt, guardedOps, inTx, ns, txControl),
         search: createSearchFn(rt, guardedOps),
       },
-      async seal() {
-        closed = true;
-        await txTail;
+      async seal(mode: "commit" | "abort") {
+        accepting = false;
+        if (mode === "abort") {
+          closed = true;
+          await txTail;
+          return;
+        }
+        drainingForCommit = true;
+        try {
+          await txTail;
+        } finally {
+          closed = true;
+        }
+        if (hasInFlightError) {
+          throw inFlightError;
+        }
       },
     };
   };
@@ -1602,11 +1635,15 @@ export async function openVellum(options: VellumOptions): Promise<Vellum> {
     async withTransaction<T>(fn: (tx: VellumTx) => Promise<T>): Promise<T> {
       return driver.withTransaction(async (txOps) => {
         const txHandle = makeTxSurface(txOps, true);
+        let result: T;
         try {
-          return await fn(txHandle.surface);
-        } finally {
-          await txHandle.seal();
+          result = await fn(txHandle.surface);
+        } catch (err) {
+          await txHandle.seal("abort");
+          throw err;
         }
+        await txHandle.seal("commit");
+        return result;
       });
     },
 

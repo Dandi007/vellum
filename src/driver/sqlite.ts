@@ -229,7 +229,6 @@ export class SqliteDriver implements StorageDriver {
   private readonly db: DatabaseSync;
   private readonly readDb: DatabaseSync;
   private writeChain: Promise<void> = Promise.resolve();
-  private readExportChain: Promise<void> = Promise.resolve();
   private activeWriteTx = false;
   private readonly txScope = new AsyncLocalStorage<boolean>();
   private readonly isTxView: boolean = false;
@@ -242,10 +241,10 @@ export class SqliteDriver implements StorageDriver {
     this.readDb = dbPath === ":memory:" ? this.db : new DatabaseSync(dbPath);
   }
 
-  private async reader(): Promise<DatabaseSync> {
-    if (this.isTxView) return this.db;
-    if (this.readDb !== this.db) return this.readDb;
-    // In-memory SQLite has a single connection (no WAL snapshot); never allow dirty reads of an open write tx
+  private async withReader<T>(fn: (rdb: DatabaseSync) => T): Promise<T> {
+    if (this.isTxView) return fn(this.db);
+    if (this.readDb !== this.db) return fn(this.readDb);
+    // In-memory SQLite shares a single connection (no WAL snapshot); check and run synchronously with zero await gap
     while (this.activeWriteTx) {
       if (this.txScope.getStore() === true) {
         throw new VellumError(
@@ -255,7 +254,7 @@ export class SqliteDriver implements StorageDriver {
       }
       await this.writeChain;
     }
-    return this.readDb;
+    return fn(this.readDb);
   }
 
   private createTxView(): DriverOps {
@@ -476,22 +475,24 @@ export class SqliteDriver implements StorageDriver {
   }
 
   async getEntry(tenant: string, namespace: string, id: string, includeDeleted = false): Promise<EntryRecord | null> {
-    const rdb = await this.reader();
-    const sql = includeDeleted
-      ? "SELECT * FROM entries WHERE tenant = ? AND namespace = ? AND id = ?"
-      : "SELECT * FROM entries WHERE tenant = ? AND namespace = ? AND id = ? AND deleted_at IS NULL";
-    const row = this.withBusyRetry(() => rdb.prepare(sql).get(tenant, namespace, id)) as RawEntryRow | undefined;
-    return row ? toEntry(row) : null;
+    return this.withReader((rdb) => {
+      const sql = includeDeleted
+        ? "SELECT * FROM entries WHERE tenant = ? AND namespace = ? AND id = ?"
+        : "SELECT * FROM entries WHERE tenant = ? AND namespace = ? AND id = ? AND deleted_at IS NULL";
+      const row = this.withBusyRetry(() => rdb.prepare(sql).get(tenant, namespace, id)) as RawEntryRow | undefined;
+      return row ? toEntry(row) : null;
+    });
   }
 
   async getEntryByTitle(tenant: string, namespace: string, title: string): Promise<EntryRecord | null> {
-    const rdb = await this.reader();
-    const row = this.withBusyRetry(() =>
-      rdb
-        .prepare("SELECT * FROM entries WHERE tenant = ? AND namespace = ? AND title = ? AND deleted_at IS NULL LIMIT 1")
-        .get(tenant, namespace, title),
-    ) as RawEntryRow | undefined;
-    return row ? toEntry(row) : null;
+    return this.withReader((rdb) => {
+      const row = this.withBusyRetry(() =>
+        rdb
+          .prepare("SELECT * FROM entries WHERE tenant = ? AND namespace = ? AND title = ? AND deleted_at IS NULL LIMIT 1")
+          .get(tenant, namespace, title),
+      ) as RawEntryRow | undefined;
+      return row ? toEntry(row) : null;
+    });
   }
 
   async insertEntry(entry: EntryRecord, uniqueTitle: boolean): Promise<void> {
@@ -623,60 +624,61 @@ export class SqliteDriver implements StorageDriver {
     let cursorState = filter.cursor ? decodeCursor(filter.cursor) : null;
 
     // Fast path when no metaFilter is present: exact bounded SQL LIMIT (limit + 1)
-    const rdb = await this.reader();
-    if (!filter.metaFilter) {
-      const where = [...baseWhere];
-      const params = [...baseParams];
-      if (cursorState) {
-        where.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
-        params.push(cursorState.updatedAt, cursorState.updatedAt, cursorState.id);
+    return this.withReader((rdb) => {
+      if (!filter.metaFilter) {
+        const where = [...baseWhere];
+        const params = [...baseParams];
+        if (cursorState) {
+          where.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
+          params.push(cursorState.updatedAt, cursorState.updatedAt, cursorState.id);
+        }
+        params.push(limit + 1);
+        const sql = `SELECT * FROM entries WHERE ${where.join(" AND ")} ORDER BY updated_at DESC, id DESC LIMIT ?`;
+        const rows = this.withBusyRetry(() => rdb.prepare(sql).all(...params)) as unknown as RawEntryRow[];
+        const hasMore = rows.length > limit;
+        const items = (hasMore ? rows.slice(0, limit) : rows).map(toEntry);
+        const last = items[items.length - 1];
+        return {
+          items,
+          nextCursor: hasMore && last ? encodeCursor(last.updatedAt, last.id) : null,
+        };
       }
-      params.push(limit + 1);
-      const sql = `SELECT * FROM entries WHERE ${where.join(" AND ")} ORDER BY updated_at DESC, id DESC LIMIT ?`;
-      const rows = this.withBusyRetry(() => rdb.prepare(sql).all(...params)) as unknown as RawEntryRow[];
-      const hasMore = rows.length > limit;
-      const items = (hasMore ? rows.slice(0, limit) : rows).map(toEntry);
+
+      // Bounded keyset-chunked scan when metaFilter is present (avoids unbounded memory materialization)
+      const chunkSize = Math.max(limit * 2, 100);
+      const matched: EntryRecord[] = [];
+      while (matched.length <= limit) {
+        const where = [...baseWhere];
+        const params = [...baseParams];
+        if (cursorState) {
+          where.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
+          params.push(cursorState.updatedAt, cursorState.updatedAt, cursorState.id);
+        }
+        params.push(chunkSize);
+        const sql = `SELECT * FROM entries WHERE ${where.join(" AND ")} ORDER BY updated_at DESC, id DESC LIMIT ?`;
+        const chunk = this.withBusyRetry(() => rdb.prepare(sql).all(...params)) as unknown as RawEntryRow[];
+        if (chunk.length === 0) break;
+
+        for (const row of chunk) {
+          const entry = toEntry(row);
+          if (jsonbContains(entry.meta, filter.metaFilter)) {
+            matched.push(entry);
+            if (matched.length > limit) break;
+          }
+        }
+        if (chunk.length < chunkSize) break;
+        const lastRow = chunk[chunk.length - 1]!;
+        cursorState = { updatedAt: lastRow.updated_at, id: lastRow.id };
+      }
+
+      const hasMore = matched.length > limit;
+      const items = hasMore ? matched.slice(0, limit) : matched;
       const last = items[items.length - 1];
       return {
         items,
         nextCursor: hasMore && last ? encodeCursor(last.updatedAt, last.id) : null,
       };
-    }
-
-    // Bounded keyset-chunked scan when metaFilter is present (avoids unbounded memory materialization)
-    const chunkSize = Math.max(limit * 2, 100);
-    const matched: EntryRecord[] = [];
-    while (matched.length <= limit) {
-      const where = [...baseWhere];
-      const params = [...baseParams];
-      if (cursorState) {
-        where.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
-        params.push(cursorState.updatedAt, cursorState.updatedAt, cursorState.id);
-      }
-      params.push(chunkSize);
-      const sql = `SELECT * FROM entries WHERE ${where.join(" AND ")} ORDER BY updated_at DESC, id DESC LIMIT ?`;
-      const chunk = this.withBusyRetry(() => rdb.prepare(sql).all(...params)) as unknown as RawEntryRow[];
-      if (chunk.length === 0) break;
-
-      for (const row of chunk) {
-        const entry = toEntry(row);
-        if (jsonbContains(entry.meta, filter.metaFilter)) {
-          matched.push(entry);
-          if (matched.length > limit) break;
-        }
-      }
-      if (chunk.length < chunkSize) break;
-      const lastRow = chunk[chunk.length - 1]!;
-      cursorState = { updatedAt: lastRow.updated_at, id: lastRow.id };
-    }
-
-    const hasMore = matched.length > limit;
-    const items = hasMore ? matched.slice(0, limit) : matched;
-    const last = items[items.length - 1];
-    return {
-      items,
-      nextCursor: hasMore && last ? encodeCursor(last.updatedAt, last.id) : null,
-    };
+    });
   }
 
   async getFile(
@@ -686,14 +688,15 @@ export class SqliteDriver implements StorageDriver {
     filename: string,
     includeDeleted = false,
   ): Promise<FileRecord | null> {
-    const rdb = await this.reader();
-    const sql = includeDeleted
-      ? "SELECT * FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? AND filename = ?"
-      : "SELECT * FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? AND filename = ? AND deleted_at IS NULL";
-    const row = this.withBusyRetry(() => rdb.prepare(sql).get(tenant, namespace, entryId, filename)) as
-      | RawFileRow
-      | undefined;
-    return row ? toFile(row) : null;
+    return this.withReader((rdb) => {
+      const sql = includeDeleted
+        ? "SELECT * FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? AND filename = ?"
+        : "SELECT * FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? AND filename = ? AND deleted_at IS NULL";
+      const row = this.withBusyRetry(() => rdb.prepare(sql).get(tenant, namespace, entryId, filename)) as
+        | RawFileRow
+        | undefined;
+      return row ? toFile(row) : null;
+    });
   }
 
   async listFiles(
@@ -703,31 +706,33 @@ export class SqliteDriver implements StorageDriver {
     includeDeleted = false,
     prefix?: string,
   ): Promise<FileMetaRecord[]> {
-    const rdb = await this.reader();
-    const where: string[] = ["tenant = ?", "namespace = ?", "entry_id = ?"];
-    const params: Array<string | number> = [tenant, namespace, entryId];
-    if (!includeDeleted) {
-      where.push("deleted_at IS NULL");
-    }
-    if (prefix) {
-      where.push("substr(filename, 1, length(?)) = ?");
-      params.push(prefix, prefix);
-    }
-    const sql = `SELECT tenant, namespace, entry_id, filename, content_kind, mime_type, sha256, revision, lines, bytes, next_seq, deleted_at, created_at, updated_at, created_by, updated_by
-       FROM files WHERE ${where.join(" AND ")} ORDER BY filename ASC`;
-    const rows = this.withBusyRetry(() => rdb.prepare(sql).all(...params)) as unknown as Array<
-      Omit<RawFileRow, "body" | "blob_key">
-    >;
-    return rows.map(toFileMeta);
+    return this.withReader((rdb) => {
+      const where: string[] = ["tenant = ?", "namespace = ?", "entry_id = ?"];
+      const params: Array<string | number> = [tenant, namespace, entryId];
+      if (!includeDeleted) {
+        where.push("deleted_at IS NULL");
+      }
+      if (prefix) {
+        where.push("substr(filename, 1, length(?)) = ?");
+        params.push(prefix, prefix);
+      }
+      const sql = `SELECT tenant, namespace, entry_id, filename, content_kind, mime_type, sha256, revision, lines, bytes, next_seq, deleted_at, created_at, updated_at, created_by, updated_by
+         FROM files WHERE ${where.join(" AND ")} ORDER BY filename ASC`;
+      const rows = this.withBusyRetry(() => rdb.prepare(sql).all(...params)) as unknown as Array<
+        Omit<RawFileRow, "body" | "blob_key">
+      >;
+      return rows.map(toFileMeta);
+    });
   }
 
   async listFilesWithBody(tenant: string, namespace: string, entryId: string, includeDeleted = false): Promise<FileRecord[]> {
-    const rdb = await this.reader();
-    const sql = includeDeleted
-      ? "SELECT * FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? ORDER BY filename ASC"
-      : "SELECT * FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? AND deleted_at IS NULL ORDER BY filename ASC";
-    const rows = this.withBusyRetry(() => rdb.prepare(sql).all(tenant, namespace, entryId)) as unknown as RawFileRow[];
-    return rows.map(toFile);
+    return this.withReader((rdb) => {
+      const sql = includeDeleted
+        ? "SELECT * FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? ORDER BY filename ASC"
+        : "SELECT * FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? AND deleted_at IS NULL ORDER BY filename ASC";
+      const rows = this.withBusyRetry(() => rdb.prepare(sql).all(tenant, namespace, entryId)) as unknown as RawFileRow[];
+      return rows.map(toFile);
+    });
   }
 
   async upsertFileAndSnapshot(params: UpsertFileParams): Promise<void> {
@@ -853,45 +858,47 @@ export class SqliteDriver implements StorageDriver {
     filename: string,
     revision: number,
   ): Promise<SnapshotRecord | null> {
-    const rdb = await this.reader();
-    const row = this.withBusyRetry(() =>
-      rdb
-        .prepare(
-          `SELECT * FROM snapshots
-           WHERE tenant = ? AND namespace = ? AND entry_id = ? AND filename = ? AND revision = ?`,
-        )
-        .get(tenant, namespace, entryId, filename, revision),
-    ) as RawSnapshotRow | undefined;
-    return row ? toSnapshot(row) : null;
+    return this.withReader((rdb) => {
+      const row = this.withBusyRetry(() =>
+        rdb
+          .prepare(
+            `SELECT * FROM snapshots
+             WHERE tenant = ? AND namespace = ? AND entry_id = ? AND filename = ? AND revision = ?`,
+          )
+          .get(tenant, namespace, entryId, filename, revision),
+      ) as RawSnapshotRow | undefined;
+      return row ? toSnapshot(row) : null;
+    });
   }
 
   async listSnapshots(tenant: string, namespace: string, entryId: string, filename: string): Promise<SnapshotMetaRecord[]> {
-    const rdb = await this.reader();
-    const rows = this.withBusyRetry(() =>
-      rdb
-        .prepare(
-          `SELECT entry_id, namespace, filename, content_kind, mime_type, sha256, revision, lines, bytes, created_at, updated_at, created_by, updated_by
-           FROM snapshots
-           WHERE tenant = ? AND namespace = ? AND entry_id = ? AND filename = ?
-           ORDER BY revision DESC`,
-        )
-        .all(tenant, namespace, entryId, filename),
-    ) as unknown as Array<Omit<RawSnapshotRow, "tenant" | "body" | "blob_key">>;
-    return rows.map((r) => ({
-      entryId: r.entry_id,
-      namespace: r.namespace,
-      filename: r.filename,
-      contentKind: r.content_kind === "binary" ? "binary" : "text",
-      mimeType: r.mime_type || "text/plain; charset=utf-8",
-      sha256: r.sha256 ?? null,
-      revision: r.revision,
-      lines: r.lines,
-      bytes: r.bytes,
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
-      createdBy: r.created_by,
-      updatedBy: r.updated_by,
-    }));
+    return this.withReader((rdb) => {
+      const rows = this.withBusyRetry(() =>
+        rdb
+          .prepare(
+            `SELECT entry_id, namespace, filename, content_kind, mime_type, sha256, revision, lines, bytes, created_at, updated_at, created_by, updated_by
+             FROM snapshots
+             WHERE tenant = ? AND namespace = ? AND entry_id = ? AND filename = ?
+             ORDER BY revision DESC`,
+          )
+          .all(tenant, namespace, entryId, filename),
+      ) as unknown as Array<Omit<RawSnapshotRow, "tenant" | "body" | "blob_key">>;
+      return rows.map((r) => ({
+        entryId: r.entry_id,
+        namespace: r.namespace,
+        filename: r.filename,
+        contentKind: r.content_kind === "binary" ? "binary" : "text",
+        mimeType: r.mime_type || "text/plain; charset=utf-8",
+        sha256: r.sha256 ?? null,
+        revision: r.revision,
+        lines: r.lines,
+        bytes: r.bytes,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        createdBy: r.created_by,
+        updatedBy: r.updated_by,
+      }));
+    });
   }
 
   async searchFiles(params: SearchFilesParams): Promise<SearchHit[]> {
@@ -901,56 +908,120 @@ export class SqliteDriver implements StorageDriver {
     const limit = Math.min(200, Math.max(1, params.limit));
     const normTag = params.tag?.trim().toLowerCase();
 
-    const rdb = await this.reader();
-    if (!params.degraded && params.tokens.length > 0) {
-      const ftsMatch = params.tokens.map(escapeFts5Token).join(" AND ");
-      const where: string[] = [
-        "files_fts MATCH ?",
-        "f.tenant = files_fts.tenant",
-        "f.namespace = files_fts.namespace",
-        "f.entry_id = files_fts.entry_id",
-        "f.filename = files_fts.filename",
-        "e.tenant = f.tenant",
-        "e.namespace = f.namespace",
-        "e.id = f.entry_id",
-        "f.deleted_at IS NULL",
-        "e.deleted_at IS NULL",
-      ];
-      const sqlParams: Array<string | number> = [ftsMatch];
+    return this.withReader((rdb) => {
+      if (!params.degraded && params.tokens.length > 0) {
+        const ftsMatch = params.tokens.map(escapeFts5Token).join(" AND ");
+        const where: string[] = [
+          "files_fts MATCH ?",
+          "f.tenant = files_fts.tenant",
+          "f.namespace = files_fts.namespace",
+          "f.entry_id = files_fts.entry_id",
+          "f.filename = files_fts.filename",
+          "e.tenant = f.tenant",
+          "e.namespace = f.namespace",
+          "e.id = f.entry_id",
+          "f.deleted_at IS NULL",
+          "e.deleted_at IS NULL",
+        ];
+        const sqlParams: Array<string | number> = [ftsMatch];
 
-      // Explicit tenant filter (covered by mutation check)
-      where.push("f.tenant = ?");
-      sqlParams.push(params.tenant);
+        // Explicit tenant filter (covered by mutation check)
+        where.push("f.tenant = ?");
+        sqlParams.push(params.tenant);
 
-      if (params.namespaces && params.namespaces.length > 0) {
-        where.push(`f.namespace IN (${params.namespaces.map(() => "?").join(",")})`);
-        sqlParams.push(...params.namespaces);
-      }
-      if (params.entryId) {
-        where.push("f.entry_id = ?");
-        sqlParams.push(params.entryId);
-      }
-      if (!params.includeArchived) {
-        where.push("e.archived = 0");
+        if (params.namespaces && params.namespaces.length > 0) {
+          where.push(`f.namespace IN (${params.namespaces.map(() => "?").join(",")})`);
+          sqlParams.push(...params.namespaces);
+        }
+        if (params.entryId) {
+          where.push("f.entry_id = ?");
+          sqlParams.push(params.entryId);
+        }
+        if (!params.includeArchived) {
+          where.push("e.archived = 0");
+        }
+
+        const sql = `
+          SELECT f.namespace, f.entry_id, e.title, e.tags_json, e.meta_json,
+                 f.filename, f.content_kind, f.body, f.revision, f.lines, f.bytes,
+                 bm25(files_fts, 0, 0, 0, 0, 0, 6.0, 2.0, 1.0) AS rank_score
+          FROM files_fts
+          JOIN files f ON f.tenant = files_fts.tenant AND f.namespace = files_fts.namespace AND f.entry_id = files_fts.entry_id AND f.filename = files_fts.filename
+          JOIN entries e ON e.tenant = f.tenant AND e.namespace = f.namespace AND e.id = f.entry_id
+          WHERE files_fts MATCH ?
+            AND f.tenant = ?
+            AND f.deleted_at IS NULL
+            AND e.deleted_at IS NULL
+            ${params.namespaces && params.namespaces.length > 0 ? `AND f.namespace IN (${params.namespaces.map(() => "?").join(",")})` : ""}
+            ${params.entryId ? "AND f.entry_id = ?" : ""}
+            ${!params.includeArchived ? "AND e.archived = 0" : ""}
+          LIMIT 500
+        `;
+        const queryParams: Array<string | number> = [ftsMatch, params.tenant];
+        if (params.namespaces && params.namespaces.length > 0) queryParams.push(...params.namespaces);
+        if (params.entryId) queryParams.push(params.entryId);
+
+        const rows = this.withBusyRetry(() => rdb.prepare(sql).all(...queryParams)) as unknown as Array<{
+          namespace: string;
+          entry_id: string;
+          title: string;
+          tags_json: string;
+          meta_json: string;
+          filename: string;
+          content_kind: "text" | "binary";
+          body: string;
+          revision: number;
+          lines: number;
+          bytes: number;
+          rank_score: number;
+        }>;
+
+        const hits: SearchHit[] = [];
+        for (const row of rows) {
+          if (normTag) {
+            const tags = JSON.parse(row.tags_json) as string[];
+            if (!tags.includes(normTag)) continue;
+          }
+          if (params.metaFilter) {
+            const meta = JSON.parse(row.meta_json) as Record<string, unknown>;
+            if (!jsonbContains(meta, params.metaFilter)) continue;
+          }
+          const boost = computeTitleBoost(row.title, q, params.tokens);
+          // bm25 is negative (more negative = better); invert to positive score + title boost
+          const score = Math.max(0, -Number(row.rank_score || 0)) + boost;
+          const loc = row.content_kind === "binary" ? { line: 0, snippet: row.filename } : locateHitLine(row.body, q, params.tokens);
+          hits.push({
+            namespace: row.namespace,
+            entryId: row.entry_id,
+            title: row.title,
+            filename: row.filename,
+            line: loc.line,
+            snippet: loc.snippet,
+            score,
+            fileRevision: row.revision,
+            lines: row.lines,
+            bytes: row.bytes,
+          });
+        }
+        hits.sort((a, b) => b.score - a.score || a.entryId.localeCompare(b.entryId) || a.filename.localeCompare(b.filename));
+        return hits.slice(0, limit);
       }
 
+      // Substring fallback (used when degraded or query contains only punctuation like "+++")
+      const lowerQ = q.toLowerCase();
       const sql = `
         SELECT f.namespace, f.entry_id, e.title, e.tags_json, e.meta_json,
-               f.filename, f.content_kind, f.body, f.revision, f.lines, f.bytes,
-               bm25(files_fts, 0, 0, 0, 0, 0, 6.0, 2.0, 1.0) AS rank_score
-        FROM files_fts
-        JOIN files f ON f.tenant = files_fts.tenant AND f.namespace = files_fts.namespace AND f.entry_id = files_fts.entry_id AND f.filename = files_fts.filename
+               f.filename, f.content_kind, f.body, f.revision, f.lines, f.bytes
+        FROM files f
         JOIN entries e ON e.tenant = f.tenant AND e.namespace = f.namespace AND e.id = f.entry_id
-        WHERE files_fts MATCH ?
-          AND f.tenant = ?
-          AND f.deleted_at IS NULL
+        WHERE f.deleted_at IS NULL
           AND e.deleted_at IS NULL
+          AND f.tenant = ?
           ${params.namespaces && params.namespaces.length > 0 ? `AND f.namespace IN (${params.namespaces.map(() => "?").join(",")})` : ""}
           ${params.entryId ? "AND f.entry_id = ?" : ""}
           ${!params.includeArchived ? "AND e.archived = 0" : ""}
-        LIMIT 500
       `;
-      const queryParams: Array<string | number> = [ftsMatch, params.tenant];
+      const queryParams: Array<string | number> = [params.tenant];
       if (params.namespaces && params.namespaces.length > 0) queryParams.push(...params.namespaces);
       if (params.entryId) queryParams.push(params.entryId);
 
@@ -966,22 +1037,19 @@ export class SqliteDriver implements StorageDriver {
         revision: number;
         lines: number;
         bytes: number;
-        rank_score: number;
       }>;
 
       const hits: SearchHit[] = [];
       for (const row of rows) {
-        if (normTag) {
-          const tags = JSON.parse(row.tags_json) as string[];
-          if (!tags.includes(normTag)) continue;
-        }
-        if (params.metaFilter) {
-          const meta = JSON.parse(row.meta_json) as Record<string, unknown>;
-          if (!jsonbContains(meta, params.metaFilter)) continue;
-        }
+        const tags = JSON.parse(row.tags_json) as string[];
+        if (normTag && !tags.includes(normTag)) continue;
+        if (params.metaFilter && !jsonbContains(JSON.parse(row.meta_json), params.metaFilter)) continue;
+
+        const bodyPart = row.content_kind === "binary" ? row.filename : row.body;
+        const haystack = `${row.title}\n${tags.join(" ")}\n${bodyPart}`.toLowerCase();
+        if (!haystack.includes(lowerQ)) continue;
+
         const boost = computeTitleBoost(row.title, q, params.tokens);
-        // bm25 is negative (more negative = better); invert to positive score + title boost
-        const score = Math.max(0, -Number(row.rank_score || 0)) + boost;
         const loc = row.content_kind === "binary" ? { line: 0, snippet: row.filename } : locateHitLine(row.body, q, params.tokens);
         hits.push({
           namespace: row.namespace,
@@ -990,7 +1058,7 @@ export class SqliteDriver implements StorageDriver {
           filename: row.filename,
           line: loc.line,
           snippet: loc.snippet,
-          score,
+          score: 1 + boost,
           fileRevision: row.revision,
           lines: row.lines,
           bytes: row.bytes,
@@ -998,67 +1066,7 @@ export class SqliteDriver implements StorageDriver {
       }
       hits.sort((a, b) => b.score - a.score || a.entryId.localeCompare(b.entryId) || a.filename.localeCompare(b.filename));
       return hits.slice(0, limit);
-    }
-
-    // Substring fallback (used when degraded or query contains only punctuation like "+++")
-    const lowerQ = q.toLowerCase();
-    const sql = `
-      SELECT f.namespace, f.entry_id, e.title, e.tags_json, e.meta_json,
-             f.filename, f.content_kind, f.body, f.revision, f.lines, f.bytes
-      FROM files f
-      JOIN entries e ON e.tenant = f.tenant AND e.namespace = f.namespace AND e.id = f.entry_id
-      WHERE f.deleted_at IS NULL
-        AND e.deleted_at IS NULL
-        AND f.tenant = ?
-        ${params.namespaces && params.namespaces.length > 0 ? `AND f.namespace IN (${params.namespaces.map(() => "?").join(",")})` : ""}
-        ${params.entryId ? "AND f.entry_id = ?" : ""}
-        ${!params.includeArchived ? "AND e.archived = 0" : ""}
-    `;
-    const queryParams: Array<string | number> = [params.tenant];
-    if (params.namespaces && params.namespaces.length > 0) queryParams.push(...params.namespaces);
-    if (params.entryId) queryParams.push(params.entryId);
-
-    const rows = this.withBusyRetry(() => rdb.prepare(sql).all(...queryParams)) as unknown as Array<{
-      namespace: string;
-      entry_id: string;
-      title: string;
-      tags_json: string;
-      meta_json: string;
-      filename: string;
-      content_kind: "text" | "binary";
-      body: string;
-      revision: number;
-      lines: number;
-      bytes: number;
-    }>;
-
-    const hits: SearchHit[] = [];
-    for (const row of rows) {
-      const tags = JSON.parse(row.tags_json) as string[];
-      if (normTag && !tags.includes(normTag)) continue;
-      if (params.metaFilter && !jsonbContains(JSON.parse(row.meta_json), params.metaFilter)) continue;
-
-      const bodyPart = row.content_kind === "binary" ? row.filename : row.body;
-      const haystack = `${row.title}\n${tags.join(" ")}\n${bodyPart}`.toLowerCase();
-      if (!haystack.includes(lowerQ)) continue;
-
-      const boost = computeTitleBoost(row.title, q, params.tokens);
-      const loc = row.content_kind === "binary" ? { line: 0, snippet: row.filename } : locateHitLine(row.body, q, params.tokens);
-      hits.push({
-        namespace: row.namespace,
-        entryId: row.entry_id,
-        title: row.title,
-        filename: row.filename,
-        line: loc.line,
-        snippet: loc.snippet,
-        score: 1 + boost,
-        fileRevision: row.revision,
-        lines: row.lines,
-        bytes: row.bytes,
-      });
-    }
-    hits.sort((a, b) => b.score - a.score || a.entryId.localeCompare(b.entryId) || a.filename.localeCompare(b.filename));
-    return hits.slice(0, limit);
+    });
   }
 
   async rebuildSearchIndex(
@@ -1118,11 +1126,12 @@ export class SqliteDriver implements StorageDriver {
   }
 
   async findTokenByHash(tokenHash: string): Promise<StoredTokenRecord | null> {
-    const rdb = await this.reader();
-    const row = this.withBusyRetry(() =>
-      rdb.prepare("SELECT * FROM tokens WHERE token_hash = ?").get(tokenHash),
-    ) as RawTokenRow | undefined;
-    return row ? toToken(row) : null;
+    return this.withReader((rdb) => {
+      const row = this.withBusyRetry(() =>
+        rdb.prepare("SELECT * FROM tokens WHERE token_hash = ?").get(tokenHash),
+      ) as RawTokenRow | undefined;
+      return row ? toToken(row) : null;
+    });
   }
 
   async revokeToken(id: string, revokedAt: string): Promise<boolean> {
@@ -1145,27 +1154,27 @@ export class SqliteDriver implements StorageDriver {
       where.push("actor = ?");
       params.push(filter.actor);
     }
-    const rdb = await this.reader();
-    const sql = `SELECT id, tenant, actor, scope, namespaces_json, label, created_at, expires_at, revoked_at
-                 FROM tokens ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC`;
-    const rows = this.withBusyRetry(() => rdb.prepare(sql).all(...params)) as unknown as Array<
-      Omit<RawTokenRow, "token_hash">
-    >;
-    return rows.map((r) => ({
-      id: r.id,
-      tenant: r.tenant,
-      actor: r.actor,
-      scope: r.scope,
-      namespaces: r.namespaces_json ? (JSON.parse(r.namespaces_json) as string[]) : null,
-      label: r.label,
-      createdAt: r.created_at,
-      expiresAt: r.expires_at,
-      revokedAt: r.revoked_at,
-    }));
+    return this.withReader((rdb) => {
+      const sql = `SELECT id, tenant, actor, scope, namespaces_json, label, created_at, expires_at, revoked_at
+                   FROM tokens ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC`;
+      const rows = this.withBusyRetry(() => rdb.prepare(sql).all(...params)) as unknown as Array<
+        Omit<RawTokenRow, "token_hash">
+      >;
+      return rows.map((r) => ({
+        id: r.id,
+        tenant: r.tenant,
+        actor: r.actor,
+        scope: r.scope,
+        namespaces: r.namespaces_json ? (JSON.parse(r.namespaces_json) as string[]) : null,
+        label: r.label,
+        createdAt: r.created_at,
+        expiresAt: r.expires_at,
+        revokedAt: r.revoked_at,
+      }));
+    });
   }
 
   async listReferencedBlobKeys(filter?: { tenant?: string }): Promise<Set<string>> {
-    const keys = new Set<string>();
     const sql = filter?.tenant
       ? `SELECT DISTINCT blob_key FROM files WHERE blob_key IS NOT NULL AND tenant = ?
          UNION
@@ -1173,13 +1182,15 @@ export class SqliteDriver implements StorageDriver {
       : `SELECT DISTINCT blob_key FROM files WHERE blob_key IS NOT NULL
          UNION
          SELECT DISTINCT blob_key FROM snapshots WHERE blob_key IS NOT NULL`;
-    const rdb = await this.reader();
-    const params = filter?.tenant ? [filter.tenant, filter.tenant] : [];
-    const rows = this.withBusyRetry(() => rdb.prepare(sql).all(...params)) as unknown as Array<{ blob_key: string }>;
-    for (const r of rows) {
-      if (r.blob_key) keys.add(r.blob_key);
-    }
-    return keys;
+    return this.withReader((rdb) => {
+      const keys = new Set<string>();
+      const params = filter?.tenant ? [filter.tenant, filter.tenant] : [];
+      const rows = this.withBusyRetry(() => rdb.prepare(sql).all(...params)) as unknown as Array<{ blob_key: string }>;
+      for (const r of rows) {
+        if (r.blob_key) keys.add(r.blob_key);
+      }
+      return keys;
+    });
   }
 
   async *exportRows(filter?: { tenant?: string; namespace?: string; includeTokens?: boolean }): AsyncIterable<ExportRow> {
@@ -1194,17 +1205,15 @@ export class SqliteDriver implements StorageDriver {
       params.push(filter.namespace);
     }
 
-    // Hold a consistent committed WAL read snapshot on readDb (never read uncommitted write-tx state)
+    // Hold a consistent committed WAL read snapshot on a dedicated connection for file-backed DBs
+    // so paused export iterators NEVER pin `readDb` to a stale snapshot (preserves INV-6 fresh reads).
     const isFileBacked = this.readDb !== this.db;
     let releaseRead: () => void = () => {};
     let exportConn: DatabaseSync;
+    let dedicatedConn = false;
     if (isFileBacked) {
-      const prev = this.readExportChain;
-      this.readExportChain = new Promise<void>((resolve) => {
-        releaseRead = resolve;
-      });
-      await prev;
-      exportConn = this.readDb;
+      exportConn = new DatabaseSync(this.dbPath);
+      dedicatedConn = true;
     } else {
       if (this.activeWriteTx && this.txScope.getStore() === true) {
         throw new VellumError(
@@ -1220,6 +1229,10 @@ export class SqliteDriver implements StorageDriver {
       exportConn = this.readDb;
     }
     try {
+      if (dedicatedConn) {
+        exportConn.exec("PRAGMA busy_timeout = 2500;");
+        exportConn.exec("PRAGMA query_only = ON;");
+      }
       this.withBusyRetry(() => exportConn.exec("BEGIN DEFERRED;"));
       const entryRows = this.withBusyRetry(() =>
         exportConn
@@ -1327,6 +1340,13 @@ export class SqliteDriver implements StorageDriver {
         exportConn.exec("ROLLBACK;");
       } catch {
         // Ignore if already ended
+      }
+      if (dedicatedConn) {
+        try {
+          exportConn.close();
+        } catch {
+          // Ignore close failure
+        }
       }
       releaseRead();
     }
@@ -1522,67 +1542,68 @@ export class SqliteDriver implements StorageDriver {
     }
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
-    const rdb = await this.reader();
-    const entryCount = (
-      this.withBusyRetry(() => rdb.prepare(`SELECT COUNT(*) AS c FROM entries ${clause}`).get(...params)) as { c: number }
-    ).c;
+    return this.withReader((rdb) => {
+      const entryCount = (
+        this.withBusyRetry(() => rdb.prepare(`SELECT COUNT(*) AS c FROM entries ${clause}`).get(...params)) as { c: number }
+      ).c;
 
-    const fRows = this.withBusyRetry(() =>
-      rdb
-        .prepare(`SELECT tenant, namespace, entry_id, filename, content_kind, sha256, body, revision, deleted_at, next_seq FROM files ${clause} ORDER BY tenant, namespace, entry_id, filename`)
-        .all(...params),
-    ) as unknown as Array<{
-      tenant: string;
-      namespace: string;
-      entry_id: string;
-      filename: string;
-      content_kind: "text" | "binary";
-      sha256: string | null;
-      body: string;
-      revision: number;
-      deleted_at: string | null;
-      next_seq: number;
-    }>;
+      const fRows = this.withBusyRetry(() =>
+        rdb
+          .prepare(`SELECT tenant, namespace, entry_id, filename, content_kind, sha256, body, revision, deleted_at, next_seq FROM files ${clause} ORDER BY tenant, namespace, entry_id, filename`)
+          .all(...params),
+      ) as unknown as Array<{
+        tenant: string;
+        namespace: string;
+        entry_id: string;
+        filename: string;
+        content_kind: "text" | "binary";
+        sha256: string | null;
+        body: string;
+        revision: number;
+        deleted_at: string | null;
+        next_seq: number;
+      }>;
 
-    const fileDigests: VerifyDigestReport["fileDigests"] = {};
-    for (const f of fRows) {
-      const k = formatDigestKey(f.tenant, f.namespace, f.entry_id, f.filename);
-      fileDigests[k] = {
-        revision: f.revision,
-        deleted: f.deleted_at !== null,
-        sha256: f.content_kind === "binary" ? (f.sha256 ?? sha256("")) : sha256(f.body),
-        nextSeq: f.next_seq,
+      const fileDigests: VerifyDigestReport["fileDigests"] = {};
+      for (const f of fRows) {
+        const k = formatDigestKey(f.tenant, f.namespace, f.entry_id, f.filename);
+        fileDigests[k] = {
+          revision: f.revision,
+          deleted: f.deleted_at !== null,
+          sha256: f.content_kind === "binary" ? (f.sha256 ?? sha256("")) : sha256(f.body),
+          nextSeq: f.next_seq,
+        };
+      }
+
+      const sRows = this.withBusyRetry(() =>
+        rdb
+          .prepare(`SELECT tenant, namespace, entry_id, filename, revision, content_kind, sha256, body FROM snapshots ${clause} ORDER BY tenant, namespace, entry_id, filename, revision`)
+          .all(...params),
+      ) as unknown as Array<{
+        tenant: string;
+        namespace: string;
+        entry_id: string;
+        filename: string;
+        revision: number;
+        content_kind: "text" | "binary";
+        sha256: string | null;
+        body: string;
+      }>;
+
+      const snapshotDigests: Record<string, string> = {};
+      for (const s of sRows) {
+        snapshotDigests[`${formatDigestKey(s.tenant, s.namespace, s.entry_id, s.filename)}@${s.revision}`] =
+          s.content_kind === "binary" ? (s.sha256 ?? sha256("")) : sha256(s.body);
+      }
+
+      return {
+        entries: Number(entryCount),
+        files: fRows.length,
+        snapshots: sRows.length,
+        fileDigests,
+        snapshotDigests,
       };
-    }
-
-    const sRows = this.withBusyRetry(() =>
-      rdb
-        .prepare(`SELECT tenant, namespace, entry_id, filename, revision, content_kind, sha256, body FROM snapshots ${clause} ORDER BY tenant, namespace, entry_id, filename, revision`)
-        .all(...params),
-    ) as unknown as Array<{
-      tenant: string;
-      namespace: string;
-      entry_id: string;
-      filename: string;
-      revision: number;
-      content_kind: "text" | "binary";
-      sha256: string | null;
-      body: string;
-    }>;
-
-    const snapshotDigests: Record<string, string> = {};
-    for (const s of sRows) {
-      snapshotDigests[`${formatDigestKey(s.tenant, s.namespace, s.entry_id, s.filename)}@${s.revision}`] =
-        s.content_kind === "binary" ? (s.sha256 ?? sha256("")) : sha256(s.body);
-    }
-
-    return {
-      entries: Number(entryCount),
-      files: fRows.length,
-      snapshots: sRows.length,
-      fileDigests,
-      snapshotDigests,
-    };
+    });
   }
 
   async close(): Promise<void> {
