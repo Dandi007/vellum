@@ -6,7 +6,10 @@ import {
   actorOf,
   createIsolatedDriver,
   dataDir,
+  ensureE2eS3Bucket,
   expectVellumError,
+  readStreamToBuffer,
+  s3BlobConfig,
   stateDir,
 } from "./helpers/harness.js";
 
@@ -20,6 +23,8 @@ interface RestartSeedState {
   docId: string;
   activeToken: string;
   revokedToken: string;
+  binaryShaRev1: string;
+  binaryShaRev2: string;
 }
 
 describe(`06. Transaction Atomicity & Real Restart Durability (phase=${PHASE})`, () => {
@@ -62,10 +67,14 @@ describe(`06. Transaction Atomicity & Real Restart Durability (phase=${PHASE})`,
 
     it("seeds durable multi-revision data, revoked token, and next_seq before real restart", async () => {
       const stateByDriver: Record<string, RestartSeedState> = {};
+      const blobPrefix = "restart-durability";
+      const bucketInit = await ensureE2eS3Bucket(blobPrefix);
+      await bucketInit.close();
 
       for (const driver of activeDrivers()) {
         const ctx = await createIsolatedDriver(driver, {
           prefix: "restart",
+          blobs: s3BlobConfig(blobPrefix),
           fixedSqlitePath: FIXED_SQLITE_PATH,
           fixedPgSchema: FIXED_PG_SCHEMA,
           keepOnCleanup: true,
@@ -106,11 +115,23 @@ describe(`06. Transaction Atomicity & Real Restart Durability (phase=${PHASE})`,
             body: "版本二：重启前更新后的中文检索锚点",
           });
 
+          const bin1 = await v.entries("case").writeBinaryFile(actor, entry.id, "phase1/render.png", {
+            data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]),
+            mimeType: "image/png",
+          });
+          const bin2 = await v.entries("case").writeBinaryFile(actor, entry.id, "phase1/render.png", {
+            data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x99, 0x88, 0x77]),
+            mimeType: "image/png",
+            expectedRevision: bin1.revision,
+          });
+
           stateByDriver[driver] = {
             entryId: entry.id,
             docId: doc.id,
             activeToken: activeTok.token,
             revokedToken: revokedTok.token,
+            binaryShaRev1: bin1.sha256!,
+            binaryShaRev2: bin2.sha256!,
           };
         } finally {
           await ctx.cleanup();
@@ -126,12 +147,14 @@ describe(`06. Transaction Atomicity & Real Restart Durability (phase=${PHASE})`,
       expect(existsSync(STATE_FILE)).toBe(true);
       const stateByDriver = JSON.parse(readFileSync(STATE_FILE, "utf8")) as Record<string, RestartSeedState>;
 
+      const blobPrefix = "restart-durability";
       for (const driver of activeDrivers()) {
         const seeded = stateByDriver[driver];
         expect(seeded).toBeDefined();
 
         const ctx = await createIsolatedDriver(driver, {
           prefix: "restart_verify",
+          blobs: s3BlobConfig(blobPrefix),
           fixedSqlitePath: FIXED_SQLITE_PATH,
           fixedPgSchema: FIXED_PG_SCHEMA,
           keepOnCleanup: false,
@@ -161,6 +184,23 @@ describe(`06. Transaction Atomicity & Real Restart Durability (phase=${PHASE})`,
             format: (seq) => `### #${seq} 重启后续写`,
           });
           expect(a3.seq).toBe(3);
+
+          // Both latest & atRevision=1 binary blobs survived real postgres + rustfs restart!
+          const latestBin = await v.entries("case").readBinaryFile(actor, seeded!.entryId, "phase1/render.png");
+          expect(latestBin.revision).toBe(2);
+          expect(latestBin.sha256).toBe(seeded!.binaryShaRev2);
+          expect(await readStreamToBuffer(latestBin.stream)).toEqual(
+            Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x99, 0x88, 0x77]),
+          );
+
+          const rev1Bin = await v.entries("case").readBinaryFile(actor, seeded!.entryId, "phase1/render.png", {
+            atRevision: 1,
+          });
+          expect(rev1Bin.revision).toBe(1);
+          expect(rev1Bin.sha256).toBe(seeded!.binaryShaRev1);
+          expect(await readStreamToBuffer(rev1Bin.stream)).toEqual(
+            Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]),
+          );
         } finally {
           await ctx.cleanup();
         }

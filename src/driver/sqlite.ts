@@ -56,6 +56,10 @@ interface RawFileRow {
   namespace: string;
   entry_id: string;
   filename: string;
+  content_kind: "text" | "binary";
+  mime_type: string;
+  sha256: string | null;
+  blob_key: string | null;
   body: string;
   revision: number;
   lines: number;
@@ -74,6 +78,10 @@ interface RawSnapshotRow {
   entry_id: string;
   filename: string;
   revision: number;
+  content_kind: "text" | "binary";
+  mime_type: string;
+  sha256: string | null;
+  blob_key: string | null;
   body: string;
   lines: number;
   bytes: number;
@@ -120,6 +128,10 @@ function toFile(row: RawFileRow): FileRecord {
     namespace: row.namespace,
     entryId: row.entry_id,
     filename: row.filename,
+    contentKind: row.content_kind === "binary" ? "binary" : "text",
+    mimeType: row.mime_type || "text/plain; charset=utf-8",
+    sha256: row.sha256 ?? null,
+    blobKey: row.blob_key ?? null,
     body: row.body,
     revision: row.revision,
     lines: row.lines,
@@ -133,12 +145,15 @@ function toFile(row: RawFileRow): FileRecord {
   };
 }
 
-function toFileMeta(row: Omit<RawFileRow, "body">): FileMetaRecord {
+function toFileMeta(row: Omit<RawFileRow, "body" | "blob_key">): FileMetaRecord {
   return {
     tenant: row.tenant,
     namespace: row.namespace,
     entryId: row.entry_id,
     filename: row.filename,
+    contentKind: row.content_kind === "binary" ? "binary" : "text",
+    mimeType: row.mime_type || "text/plain; charset=utf-8",
+    sha256: row.sha256 ?? null,
     revision: row.revision,
     lines: row.lines,
     bytes: row.bytes,
@@ -158,6 +173,10 @@ function toSnapshot(row: RawSnapshotRow): SnapshotRecord {
     entryId: row.entry_id,
     filename: row.filename,
     revision: row.revision,
+    contentKind: row.content_kind === "binary" ? "binary" : "text",
+    mimeType: row.mime_type || "text/plain; charset=utf-8",
+    sha256: row.sha256 ?? null,
+    blobKey: row.blob_key ?? null,
     body: row.body,
     lines: row.lines,
     bytes: row.bytes,
@@ -208,14 +227,25 @@ function isUniqueTitleError(err: unknown): boolean {
 export class SqliteDriver implements StorageDriver {
   readonly kind = "sqlite" as const;
   private readonly db: DatabaseSync;
+  private readonly readDb: DatabaseSync;
   private writeChain: Promise<void> = Promise.resolve();
   private readonly txScope = new AsyncLocalStorage<boolean>();
+  private readonly isTxView: boolean = false;
 
   constructor(private readonly dbPath: string) {
     if (dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
+    this.readDb = dbPath === ":memory:" ? this.db : new DatabaseSync(dbPath);
+  }
+
+  private reader(): DatabaseSync {
+    return this.isTxView ? this.db : this.readDb;
+  }
+
+  private createTxView(): DriverOps {
+    return Object.assign(Object.create(this) as SqliteDriver, { isTxView: true });
   }
 
   private withBusyRetry<T>(fn: () => T): T {
@@ -278,6 +308,10 @@ export class SqliteDriver implements StorageDriver {
           namespace TEXT NOT NULL,
           entry_id TEXT NOT NULL,
           filename TEXT NOT NULL,
+          content_kind TEXT NOT NULL DEFAULT 'text',
+          mime_type TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8',
+          sha256 TEXT,
+          blob_key TEXT,
           body TEXT NOT NULL,
           revision INTEGER NOT NULL,
           lines INTEGER NOT NULL,
@@ -298,6 +332,10 @@ export class SqliteDriver implements StorageDriver {
           entry_id TEXT NOT NULL,
           filename TEXT NOT NULL,
           revision INTEGER NOT NULL,
+          content_kind TEXT NOT NULL DEFAULT 'text',
+          mime_type TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8',
+          sha256 TEXT,
+          blob_key TEXT,
           body TEXT NOT NULL,
           lines INTEGER NOT NULL,
           bytes INTEGER NOT NULL,
@@ -335,12 +373,36 @@ export class SqliteDriver implements StorageDriver {
           tokenize='unicode61'
         );
       `);
+
+      // Idempotent v0.1 -> v0.2 column upgrade for existing SQLite databases
+      const ensureColumns = (table: "files" | "snapshots") => {
+        const info = this.db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{ name: string }>;
+        const existing = new Set(info.map((c) => c.name));
+        const additions: Array<[string, string]> = [
+          ["content_kind", "TEXT NOT NULL DEFAULT 'text'"],
+          ["mime_type", "TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8'"],
+          ["sha256", "TEXT"],
+          ["blob_key", "TEXT"],
+        ];
+        for (const [col, def] of additions) {
+          if (!existing.has(col)) {
+            this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def};`);
+          }
+        }
+      };
+      ensureColumns("files");
+      ensureColumns("snapshots");
     });
+    if (this.readDb !== this.db) {
+      this.withBusyRetry(() => {
+        this.readDb.exec("PRAGMA busy_timeout = 2500; PRAGMA query_only = ON;");
+      });
+    }
   }
 
   async withTransaction<T>(fn: (tx: DriverOps) => Promise<T>): Promise<T> {
     if (this.txScope.getStore() === true) {
-      return fn(this);
+      return fn(this.createTxView());
     }
 
     const prev = this.writeChain;
@@ -353,7 +415,7 @@ export class SqliteDriver implements StorageDriver {
     try {
       this.withBusyRetry(() => this.db.exec("BEGIN IMMEDIATE;"));
       try {
-        const result = await this.txScope.run(true, () => fn(this));
+        const result = await this.txScope.run(true, () => fn(this.createTxView()));
         this.withBusyRetry(() => this.db.exec("COMMIT;"));
         return result;
       } catch (err) {
@@ -399,13 +461,13 @@ export class SqliteDriver implements StorageDriver {
     const sql = includeDeleted
       ? "SELECT * FROM entries WHERE tenant = ? AND namespace = ? AND id = ?"
       : "SELECT * FROM entries WHERE tenant = ? AND namespace = ? AND id = ? AND deleted_at IS NULL";
-    const row = this.withBusyRetry(() => this.db.prepare(sql).get(tenant, namespace, id)) as RawEntryRow | undefined;
+    const row = this.withBusyRetry(() => this.reader().prepare(sql).get(tenant, namespace, id)) as RawEntryRow | undefined;
     return row ? toEntry(row) : null;
   }
 
   async getEntryByTitle(tenant: string, namespace: string, title: string): Promise<EntryRecord | null> {
     const row = this.withBusyRetry(() =>
-      this.db
+      this.reader()
         .prepare("SELECT * FROM entries WHERE tenant = ? AND namespace = ? AND title = ? AND deleted_at IS NULL LIMIT 1")
         .get(tenant, namespace, title),
     ) as RawEntryRow | undefined;
@@ -550,7 +612,7 @@ export class SqliteDriver implements StorageDriver {
       }
       params.push(limit + 1);
       const sql = `SELECT * FROM entries WHERE ${where.join(" AND ")} ORDER BY updated_at DESC, id DESC LIMIT ?`;
-      const rows = this.withBusyRetry(() => this.db.prepare(sql).all(...params)) as unknown as RawEntryRow[];
+      const rows = this.withBusyRetry(() => this.reader().prepare(sql).all(...params)) as unknown as RawEntryRow[];
       const hasMore = rows.length > limit;
       const items = (hasMore ? rows.slice(0, limit) : rows).map(toEntry);
       const last = items[items.length - 1];
@@ -572,7 +634,7 @@ export class SqliteDriver implements StorageDriver {
       }
       params.push(chunkSize);
       const sql = `SELECT * FROM entries WHERE ${where.join(" AND ")} ORDER BY updated_at DESC, id DESC LIMIT ?`;
-      const chunk = this.withBusyRetry(() => this.db.prepare(sql).all(...params)) as unknown as RawEntryRow[];
+      const chunk = this.withBusyRetry(() => this.reader().prepare(sql).all(...params)) as unknown as RawEntryRow[];
       if (chunk.length === 0) break;
 
       for (const row of chunk) {
@@ -606,20 +668,32 @@ export class SqliteDriver implements StorageDriver {
     const sql = includeDeleted
       ? "SELECT * FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? AND filename = ?"
       : "SELECT * FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? AND filename = ? AND deleted_at IS NULL";
-    const row = this.withBusyRetry(() => this.db.prepare(sql).get(tenant, namespace, entryId, filename)) as
+    const row = this.withBusyRetry(() => this.reader().prepare(sql).get(tenant, namespace, entryId, filename)) as
       | RawFileRow
       | undefined;
     return row ? toFile(row) : null;
   }
 
-  async listFiles(tenant: string, namespace: string, entryId: string, includeDeleted = false): Promise<FileMetaRecord[]> {
-    const sql = includeDeleted
-      ? `SELECT tenant, namespace, entry_id, filename, revision, lines, bytes, next_seq, deleted_at, created_at, updated_at, created_by, updated_by
-         FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? ORDER BY filename ASC`
-      : `SELECT tenant, namespace, entry_id, filename, revision, lines, bytes, next_seq, deleted_at, created_at, updated_at, created_by, updated_by
-         FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? AND deleted_at IS NULL ORDER BY filename ASC`;
-    const rows = this.withBusyRetry(() => this.db.prepare(sql).all(tenant, namespace, entryId)) as unknown as Array<
-      Omit<RawFileRow, "body">
+  async listFiles(
+    tenant: string,
+    namespace: string,
+    entryId: string,
+    includeDeleted = false,
+    prefix?: string,
+  ): Promise<FileMetaRecord[]> {
+    const where: string[] = ["tenant = ?", "namespace = ?", "entry_id = ?"];
+    const params: Array<string | number> = [tenant, namespace, entryId];
+    if (!includeDeleted) {
+      where.push("deleted_at IS NULL");
+    }
+    if (prefix) {
+      where.push("substr(filename, 1, length(?)) = ?");
+      params.push(prefix, prefix);
+    }
+    const sql = `SELECT tenant, namespace, entry_id, filename, content_kind, mime_type, sha256, revision, lines, bytes, next_seq, deleted_at, created_at, updated_at, created_by, updated_by
+       FROM files WHERE ${where.join(" AND ")} ORDER BY filename ASC`;
+    const rows = this.withBusyRetry(() => this.reader().prepare(sql).all(...params)) as unknown as Array<
+      Omit<RawFileRow, "body" | "blob_key">
     >;
     return rows.map(toFileMeta);
   }
@@ -628,19 +702,61 @@ export class SqliteDriver implements StorageDriver {
     const sql = includeDeleted
       ? "SELECT * FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? ORDER BY filename ASC"
       : "SELECT * FROM files WHERE tenant = ? AND namespace = ? AND entry_id = ? AND deleted_at IS NULL ORDER BY filename ASC";
-    const rows = this.withBusyRetry(() => this.db.prepare(sql).all(tenant, namespace, entryId)) as unknown as RawFileRow[];
+    const rows = this.withBusyRetry(() => this.reader().prepare(sql).all(tenant, namespace, entryId)) as unknown as RawFileRow[];
     return rows.map(toFile);
   }
 
   async upsertFileAndSnapshot(params: UpsertFileParams): Promise<void> {
     const { file, snapshot, tokenized, updateEntryActivity } = params;
+    // Insert immutable snapshot FIRST so intra-transaction concurrent CAS races fail before mutating `files` or FTS
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO snapshots (
+            tenant, namespace, entry_id, filename, revision, content_kind, mime_type, sha256, blob_key, body, lines, bytes,
+            created_at, updated_at, created_by, updated_by
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          snapshot.tenant,
+          snapshot.namespace,
+          snapshot.entryId,
+          snapshot.filename,
+          snapshot.revision,
+          snapshot.contentKind,
+          snapshot.mimeType,
+          snapshot.sha256,
+          snapshot.blobKey,
+          snapshot.body,
+          snapshot.lines,
+          snapshot.bytes,
+          snapshot.createdAt,
+          snapshot.updatedAt,
+          snapshot.createdBy,
+          snapshot.updatedBy,
+        );
+    } catch (err) {
+      if (String(err).includes("UNIQUE constraint failed") || String(err).includes("PRIMARY KEY")) {
+        throw new VellumError(
+          "REVISION_CONFLICT",
+          `File '${file.filename}' revision ${snapshot.revision} already committed concurrently`,
+          { current_revision: snapshot.revision },
+        );
+      }
+      throw err;
+    }
+
     this.db
       .prepare(
         `INSERT INTO files (
-          tenant, namespace, entry_id, filename, body, revision, lines, bytes, next_seq, deleted_at,
+          tenant, namespace, entry_id, filename, content_kind, mime_type, sha256, blob_key, body, revision, lines, bytes, next_seq, deleted_at,
           created_at, updated_at, created_by, updated_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
         ON CONFLICT (tenant, namespace, entry_id, filename) DO UPDATE SET
+          content_kind = excluded.content_kind,
+          mime_type = excluded.mime_type,
+          sha256 = excluded.sha256,
+          blob_key = excluded.blob_key,
           body = excluded.body,
           revision = excluded.revision,
           lines = excluded.lines,
@@ -657,6 +773,10 @@ export class SqliteDriver implements StorageDriver {
         file.namespace,
         file.entryId,
         file.filename,
+        file.contentKind,
+        file.mimeType,
+        file.sha256,
+        file.blobKey,
         file.body,
         file.revision,
         file.lines,
@@ -666,28 +786,6 @@ export class SqliteDriver implements StorageDriver {
         file.updatedAt,
         file.createdBy,
         file.updatedBy,
-      );
-
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO snapshots (
-          tenant, namespace, entry_id, filename, revision, body, lines, bytes,
-          created_at, updated_at, created_by, updated_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        snapshot.tenant,
-        snapshot.namespace,
-        snapshot.entryId,
-        snapshot.filename,
-        snapshot.revision,
-        snapshot.body,
-        snapshot.lines,
-        snapshot.bytes,
-        snapshot.createdAt,
-        snapshot.updatedAt,
-        snapshot.createdBy,
-        snapshot.updatedBy,
       );
 
     this.upsertFtsRow(file.tenant, file.namespace, file.entryId, file.filename, tokenized);
@@ -732,7 +830,7 @@ export class SqliteDriver implements StorageDriver {
     revision: number,
   ): Promise<SnapshotRecord | null> {
     const row = this.withBusyRetry(() =>
-      this.db
+      this.reader()
         .prepare(
           `SELECT * FROM snapshots
            WHERE tenant = ? AND namespace = ? AND entry_id = ? AND filename = ? AND revision = ?`,
@@ -744,19 +842,22 @@ export class SqliteDriver implements StorageDriver {
 
   async listSnapshots(tenant: string, namespace: string, entryId: string, filename: string): Promise<SnapshotMetaRecord[]> {
     const rows = this.withBusyRetry(() =>
-      this.db
+      this.reader()
         .prepare(
-          `SELECT entry_id, namespace, filename, revision, lines, bytes, created_at, updated_at, created_by, updated_by
+          `SELECT entry_id, namespace, filename, content_kind, mime_type, sha256, revision, lines, bytes, created_at, updated_at, created_by, updated_by
            FROM snapshots
            WHERE tenant = ? AND namespace = ? AND entry_id = ? AND filename = ?
            ORDER BY revision DESC`,
         )
         .all(tenant, namespace, entryId, filename),
-    ) as unknown as Array<Omit<RawSnapshotRow, "tenant" | "body">>;
+    ) as unknown as Array<Omit<RawSnapshotRow, "tenant" | "body" | "blob_key">>;
     return rows.map((r) => ({
       entryId: r.entry_id,
       namespace: r.namespace,
       filename: r.filename,
+      contentKind: r.content_kind === "binary" ? "binary" : "text",
+      mimeType: r.mime_type || "text/plain; charset=utf-8",
+      sha256: r.sha256 ?? null,
       revision: r.revision,
       lines: r.lines,
       bytes: r.bytes,
@@ -808,7 +909,7 @@ export class SqliteDriver implements StorageDriver {
 
       const sql = `
         SELECT f.namespace, f.entry_id, e.title, e.tags_json, e.meta_json,
-               f.filename, f.body, f.revision, f.lines, f.bytes,
+               f.filename, f.content_kind, f.body, f.revision, f.lines, f.bytes,
                bm25(files_fts, 0, 0, 0, 0, 0, 6.0, 2.0, 1.0) AS rank_score
         FROM files_fts
         JOIN files f ON f.tenant = files_fts.tenant AND f.namespace = files_fts.namespace AND f.entry_id = files_fts.entry_id AND f.filename = files_fts.filename
@@ -826,13 +927,14 @@ export class SqliteDriver implements StorageDriver {
       if (params.namespaces && params.namespaces.length > 0) queryParams.push(...params.namespaces);
       if (params.entryId) queryParams.push(params.entryId);
 
-      const rows = this.withBusyRetry(() => this.db.prepare(sql).all(...queryParams)) as unknown as Array<{
+      const rows = this.withBusyRetry(() => this.reader().prepare(sql).all(...queryParams)) as unknown as Array<{
         namespace: string;
         entry_id: string;
         title: string;
         tags_json: string;
         meta_json: string;
         filename: string;
+        content_kind: "text" | "binary";
         body: string;
         revision: number;
         lines: number;
@@ -853,7 +955,7 @@ export class SqliteDriver implements StorageDriver {
         const boost = computeTitleBoost(row.title, q, params.tokens);
         // bm25 is negative (more negative = better); invert to positive score + title boost
         const score = Math.max(0, -Number(row.rank_score || 0)) + boost;
-        const loc = locateHitLine(row.body, q, params.tokens);
+        const loc = row.content_kind === "binary" ? { line: 0, snippet: row.filename } : locateHitLine(row.body, q, params.tokens);
         hits.push({
           namespace: row.namespace,
           entryId: row.entry_id,
@@ -875,7 +977,7 @@ export class SqliteDriver implements StorageDriver {
     const lowerQ = q.toLowerCase();
     const sql = `
       SELECT f.namespace, f.entry_id, e.title, e.tags_json, e.meta_json,
-             f.filename, f.body, f.revision, f.lines, f.bytes
+             f.filename, f.content_kind, f.body, f.revision, f.lines, f.bytes
       FROM files f
       JOIN entries e ON e.tenant = f.tenant AND e.namespace = f.namespace AND e.id = f.entry_id
       WHERE f.deleted_at IS NULL
@@ -889,13 +991,14 @@ export class SqliteDriver implements StorageDriver {
     if (params.namespaces && params.namespaces.length > 0) queryParams.push(...params.namespaces);
     if (params.entryId) queryParams.push(params.entryId);
 
-    const rows = this.withBusyRetry(() => this.db.prepare(sql).all(...queryParams)) as unknown as Array<{
+    const rows = this.withBusyRetry(() => this.reader().prepare(sql).all(...queryParams)) as unknown as Array<{
       namespace: string;
       entry_id: string;
       title: string;
       tags_json: string;
       meta_json: string;
       filename: string;
+      content_kind: "text" | "binary";
       body: string;
       revision: number;
       lines: number;
@@ -908,11 +1011,12 @@ export class SqliteDriver implements StorageDriver {
       if (normTag && !tags.includes(normTag)) continue;
       if (params.metaFilter && !jsonbContains(JSON.parse(row.meta_json), params.metaFilter)) continue;
 
-      const haystack = `${row.title}\n${tags.join(" ")}\n${row.body}`.toLowerCase();
+      const bodyPart = row.content_kind === "binary" ? row.filename : row.body;
+      const haystack = `${row.title}\n${tags.join(" ")}\n${bodyPart}`.toLowerCase();
       if (!haystack.includes(lowerQ)) continue;
 
       const boost = computeTitleBoost(row.title, q, params.tokens);
-      const loc = locateHitLine(row.body, q, params.tokens);
+      const loc = row.content_kind === "binary" ? { line: 0, snippet: row.filename } : locateHitLine(row.body, q, params.tokens);
       hits.push({
         namespace: row.namespace,
         entryId: row.entry_id,
@@ -937,7 +1041,7 @@ export class SqliteDriver implements StorageDriver {
       this.db.exec("DELETE FROM files_fts;");
       const rows = this.db
         .prepare(
-          `SELECT f.tenant, f.namespace, f.entry_id, f.filename, f.body, e.title, e.tags_json
+          `SELECT f.tenant, f.namespace, f.entry_id, f.filename, f.content_kind, f.body, e.title, e.tags_json
            FROM files f
            JOIN entries e ON e.tenant = f.tenant AND e.namespace = f.namespace AND e.id = f.entry_id
            WHERE f.deleted_at IS NULL AND e.deleted_at IS NULL`,
@@ -947,12 +1051,17 @@ export class SqliteDriver implements StorageDriver {
         namespace: string;
         entry_id: string;
         filename: string;
+        content_kind: "text" | "binary";
         body: string;
         title: string;
         tags_json: string;
       }>;
       for (const r of rows) {
-        const tok = tokenize({ title: r.title, tags: JSON.parse(r.tags_json) as string[], body: r.body });
+        const tok = tokenize({
+          title: r.title,
+          tags: JSON.parse(r.tags_json) as string[],
+          body: r.content_kind === "binary" ? r.filename : r.body,
+        });
         this.upsertFtsRow(r.tenant, r.namespace, r.entry_id, r.filename, tok);
       }
       return rows.length;
@@ -983,7 +1092,7 @@ export class SqliteDriver implements StorageDriver {
 
   async findTokenByHash(tokenHash: string): Promise<StoredTokenRecord | null> {
     const row = this.withBusyRetry(() =>
-      this.db.prepare("SELECT * FROM tokens WHERE token_hash = ?").get(tokenHash),
+      this.reader().prepare("SELECT * FROM tokens WHERE token_hash = ?").get(tokenHash),
     ) as RawTokenRow | undefined;
     return row ? toToken(row) : null;
   }
@@ -1010,7 +1119,7 @@ export class SqliteDriver implements StorageDriver {
     }
     const sql = `SELECT id, tenant, actor, scope, namespaces_json, label, created_at, expires_at, revoked_at
                  FROM tokens ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC`;
-    const rows = this.withBusyRetry(() => this.db.prepare(sql).all(...params)) as unknown as Array<
+    const rows = this.withBusyRetry(() => this.reader().prepare(sql).all(...params)) as unknown as Array<
       Omit<RawTokenRow, "token_hash">
     >;
     return rows.map((r) => ({
@@ -1024,6 +1133,23 @@ export class SqliteDriver implements StorageDriver {
       expiresAt: r.expires_at,
       revokedAt: r.revoked_at,
     }));
+  }
+
+  async listReferencedBlobKeys(filter?: { tenant?: string }): Promise<Set<string>> {
+    const keys = new Set<string>();
+    const sql = filter?.tenant
+      ? `SELECT DISTINCT blob_key FROM files WHERE blob_key IS NOT NULL AND tenant = ?
+         UNION
+         SELECT DISTINCT blob_key FROM snapshots WHERE blob_key IS NOT NULL AND tenant = ?`
+      : `SELECT DISTINCT blob_key FROM files WHERE blob_key IS NOT NULL
+         UNION
+         SELECT DISTINCT blob_key FROM snapshots WHERE blob_key IS NOT NULL`;
+    const params = filter?.tenant ? [filter.tenant, filter.tenant] : [];
+    const rows = this.withBusyRetry(() => this.reader().prepare(sql).all(...params)) as unknown as Array<{ blob_key: string }>;
+    for (const r of rows) {
+      if (r.blob_key) keys.add(r.blob_key);
+    }
+    return keys;
   }
 
   async *exportRows(filter?: { tenant?: string; namespace?: string; includeTokens?: boolean }): AsyncIterable<ExportRow> {
@@ -1076,6 +1202,10 @@ export class SqliteDriver implements StorageDriver {
           ) as unknown as RawSnapshotRow[];
           const snapshots: ExportSnapshotRow[] = sRows.map((sr) => ({
             revision: sr.revision,
+            contentKind: sr.content_kind === "binary" ? "binary" : "text",
+            mimeType: sr.mime_type || "text/plain; charset=utf-8",
+            sha256: sr.sha256 ?? null,
+            blobKey: sr.blob_key ?? null,
             body: sr.body,
             lines: sr.lines,
             bytes: sr.bytes,
@@ -1086,6 +1216,10 @@ export class SqliteDriver implements StorageDriver {
           }));
           return {
             filename: fr.filename,
+            contentKind: fr.content_kind === "binary" ? "binary" : "text",
+            mimeType: fr.mime_type || "text/plain; charset=utf-8",
+            sha256: fr.sha256 ?? null,
+            blobKey: fr.blob_key ?? null,
             body: fr.body,
             revision: fr.revision,
             lines: fr.lines,
@@ -1195,10 +1329,10 @@ export class SqliteDriver implements StorageDriver {
     }
 
     // Stream directly inside a single atomic transaction (O(1) memory overhead)
-    await this.withTransaction(async () => {
+    await this.withTransaction(async (tx) => {
       for await (const row of rows) {
         if (row.kind === "entry") {
-          const exists = await this.getEntry(row.tenant, row.namespace, row.id, true);
+          const exists = await tx.getEntry(row.tenant, row.namespace, row.id, true);
           if (exists) {
             if (skipExisting) {
               report.entriesSkipped += 1;
@@ -1206,7 +1340,7 @@ export class SqliteDriver implements StorageDriver {
             }
             throw new VellumError("REVISION_CONFLICT", `Entry '${row.tenant}/${row.namespace}/${row.id}' already exists`);
           }
-          await this.insertEntry(
+          await tx.insertEntry(
             {
               tenant: row.tenant,
               namespace: row.namespace,
@@ -1227,18 +1361,24 @@ export class SqliteDriver implements StorageDriver {
           report.entriesImported += 1;
 
           for (const f of row.files) {
+            const fKind = f.contentKind ?? "text";
+            const fMime = f.mimeType ?? (fKind === "binary" ? "application/octet-stream" : "text/plain; charset=utf-8");
             this.db
               .prepare(
                 `INSERT INTO files (
-                  tenant, namespace, entry_id, filename, body, revision, lines, bytes, next_seq, deleted_at,
+                  tenant, namespace, entry_id, filename, content_kind, mime_type, sha256, blob_key, body, revision, lines, bytes, next_seq, deleted_at,
                   created_at, updated_at, created_by, updated_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
               )
               .run(
                 row.tenant,
                 row.namespace,
                 row.id,
                 f.filename,
+                fKind,
+                fMime,
+                f.sha256 ?? null,
+                f.blobKey ?? null,
                 f.body,
                 f.revision,
                 f.lines,
@@ -1253,17 +1393,23 @@ export class SqliteDriver implements StorageDriver {
             report.filesImported += 1;
 
             if (!row.deletedAt && !f.deletedAt) {
-              const tok = tokenize({ title: row.title, tags: row.tags, body: f.body });
+              const tok = tokenize({
+                title: row.title,
+                tags: row.tags,
+                body: fKind === "binary" ? f.filename : f.body,
+              });
               this.upsertFtsRow(row.tenant, row.namespace, row.id, f.filename, tok);
             }
 
             for (const s of f.snapshots) {
+              const sKind = s.contentKind ?? fKind;
+              const sMime = s.mimeType ?? (sKind === "binary" ? "application/octet-stream" : "text/plain; charset=utf-8");
               this.db
                 .prepare(
                   `INSERT INTO snapshots (
-                    tenant, namespace, entry_id, filename, revision, body, lines, bytes,
+                    tenant, namespace, entry_id, filename, revision, content_kind, mime_type, sha256, blob_key, body, lines, bytes,
                     created_at, updated_at, created_by, updated_by
-                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                 )
                 .run(
                   row.tenant,
@@ -1271,6 +1417,10 @@ export class SqliteDriver implements StorageDriver {
                   row.id,
                   f.filename,
                   s.revision,
+                  sKind,
+                  sMime,
+                  s.sha256 ?? null,
+                  s.blobKey ?? null,
                   s.body,
                   s.lines,
                   s.bytes,
@@ -1283,7 +1433,7 @@ export class SqliteDriver implements StorageDriver {
             }
           }
         } else {
-          const exists = await this.findTokenByHash(row.tokenHash);
+          const exists = this.db.prepare("SELECT id FROM tokens WHERE token_hash = ?").get(row.tokenHash);
           if (exists) {
             if (skipExisting) {
               report.tokensSkipped += 1;
@@ -1330,18 +1480,20 @@ export class SqliteDriver implements StorageDriver {
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
     const entryCount = (
-      this.withBusyRetry(() => this.db.prepare(`SELECT COUNT(*) AS c FROM entries ${clause}`).get(...params)) as { c: number }
+      this.withBusyRetry(() => this.reader().prepare(`SELECT COUNT(*) AS c FROM entries ${clause}`).get(...params)) as { c: number }
     ).c;
 
     const fRows = this.withBusyRetry(() =>
-      this.db
-        .prepare(`SELECT tenant, namespace, entry_id, filename, body, revision, deleted_at, next_seq FROM files ${clause} ORDER BY tenant, namespace, entry_id, filename`)
+      this.reader()
+        .prepare(`SELECT tenant, namespace, entry_id, filename, content_kind, sha256, body, revision, deleted_at, next_seq FROM files ${clause} ORDER BY tenant, namespace, entry_id, filename`)
         .all(...params),
     ) as unknown as Array<{
       tenant: string;
       namespace: string;
       entry_id: string;
       filename: string;
+      content_kind: "text" | "binary";
+      sha256: string | null;
       body: string;
       revision: number;
       deleted_at: string | null;
@@ -1354,14 +1506,14 @@ export class SqliteDriver implements StorageDriver {
       fileDigests[k] = {
         revision: f.revision,
         deleted: f.deleted_at !== null,
-        sha256: sha256(f.body),
+        sha256: f.content_kind === "binary" ? (f.sha256 ?? sha256("")) : sha256(f.body),
         nextSeq: f.next_seq,
       };
     }
 
     const sRows = this.withBusyRetry(() =>
-      this.db
-        .prepare(`SELECT tenant, namespace, entry_id, filename, revision, body FROM snapshots ${clause} ORDER BY tenant, namespace, entry_id, filename, revision`)
+      this.reader()
+        .prepare(`SELECT tenant, namespace, entry_id, filename, revision, content_kind, sha256, body FROM snapshots ${clause} ORDER BY tenant, namespace, entry_id, filename, revision`)
         .all(...params),
     ) as unknown as Array<{
       tenant: string;
@@ -1369,12 +1521,15 @@ export class SqliteDriver implements StorageDriver {
       entry_id: string;
       filename: string;
       revision: number;
+      content_kind: "text" | "binary";
+      sha256: string | null;
       body: string;
     }>;
 
     const snapshotDigests: Record<string, string> = {};
     for (const s of sRows) {
-      snapshotDigests[`${s.tenant}/${s.namespace}/${s.entry_id}/${s.filename}@${s.revision}`] = sha256(s.body);
+      snapshotDigests[`${s.tenant}/${s.namespace}/${s.entry_id}/${s.filename}@${s.revision}`] =
+        s.content_kind === "binary" ? (s.sha256 ?? sha256("")) : sha256(s.body);
     }
 
     return {
@@ -1388,6 +1543,9 @@ export class SqliteDriver implements StorageDriver {
 
   async close(): Promise<void> {
     await this.writeChain;
+    if (this.readDb !== this.db) {
+      this.readDb.close();
+    }
     this.db.close();
   }
 }

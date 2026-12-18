@@ -14,7 +14,7 @@ Vellum 中所有文档资产均按三级坐标唯一寻址：
 |---|---|---|
 | `tenant` | 小写 kebab-case（`^[a-z0-9][a-z0-9-]{0,63}$`） | 多租户安全隔离边界；跨租户零可见、零可写 |
 | `namespace` | 小写 kebab-case（`^[a-z0-9][a-z0-9-]{0,63}$`） | 产品/集合隔离边界（如 `case`、`memory`、`wiki`）；支持单库多产品共存 |
-| `id` | 不可变字符串（≤ 128 字符，禁止空白与控制字符） | 实体唯一标识（支持上层自定义前缀生成，如 `c-xxxxxx` / `m-xxxxxx` / `w-xxxxxx`） |
+| `id` | 不可变字符串（≤ 128 字符，禁止空白、`/`、`\` 与控制字符） | 实体唯一标识（支持上层自定义前缀生成，如 `c-xxxxxx` / `m-xxxxxx` / `w-xxxxxx`） |
 
 ---
 
@@ -44,21 +44,25 @@ Vellum 中所有文档资产均按三级坐标唯一寻址：
 - PG 扩展索引：`GIN (tags)` 与 `GIN (meta jsonb_path_ops)`
 - **可选标题唯一约束**：对在初始化配置中声明 `uniqueTitle: true` 的命名空间（如 `wiki`），强制 `(tenant, namespace, title)` 在 `deleted_at IS NULL` 的存活记录中唯一（PG 通过部分唯一索引兜底，SQLite 通过 `UNIQUE INDEX ... WHERE deleted_at IS NULL` 兜底；软删后自动释放标题占用）。
 
-### 2.2 `files`（平铺文本文件与正文内容表）
+### 2.2 `files`（平铺与虚拟路径文件表）
 
 | 字段 | PostgreSQL 16 | SQLite | 说明 |
 |---|---|---|---|
 | `tenant` | `TEXT NOT NULL` | `TEXT NOT NULL` | 所属租户 |
 | `namespace` | `TEXT NOT NULL` | `TEXT NOT NULL` | 所属命名空间 |
 | `entry_id` | `TEXT NOT NULL` | `TEXT NOT NULL` | 所属 `entries.id`（外键 `ON DELETE CASCADE`） |
-| `filename` | `TEXT NOT NULL` | `TEXT NOT NULL` | 平铺单层文件名（1–255 字符，禁 `/`、`\`、`.`、`..`、控制字符）；单文件模式默认使用 `content.md`（可按 namespace 配置） |
-| `body` | `TEXT NOT NULL` | `TEXT NOT NULL` | UTF-8 纯文本正文（禁 NUL 字节；上限可按 namespace 配置，默认 `1 MiB`） |
+| `filename` | `TEXT NOT NULL` | `TEXT NOT NULL` | S3 风格相对虚拟路径（总长 1–512，单段 1–255，允许 `/` 分隔，禁前导/尾随 `/`、`//`、`.`、`..`、`\`、控制字符；无显式目录表）；单文件模式默认 `content.md` |
+| `content_kind` | `TEXT NOT NULL DEFAULT 'text'` | `TEXT NOT NULL DEFAULT 'text'` | `'text'` 或 `'binary'`（参见 [ADR-0004](../adr/0004-virtual-paths-and-s3-binary-blobs.md)） |
+| `mime_type` | `TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8'` | `TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8'` | 内容 MIME 类型（二进制默认 `application/octet-stream`） |
+| `sha256` | `TEXT` | `TEXT` | 二进制文件 64 位小写 SHA-256 摘要（纯文本为 `NULL`） |
+| `blob_key` | `TEXT` | `TEXT` | 二进制对象键 `<tenant>/sha256/<ab>/<cd>/<sha256>`（纯文本为 `NULL`） |
+| `body` | `TEXT NOT NULL` | `TEXT NOT NULL` | UTF-8 纯文本正文（禁 NUL 字节，默认上限 `1 MiB`；二进制行存空串 `''`） |
 | `revision` | `INTEGER NOT NULL` | `INTEGER NOT NULL` | 该文件独立版本号（创建为 `1`，每次变更 `+1`） |
-| `lines` | `INTEGER NOT NULL` | `INTEGER NOT NULL` | 逻辑行数（空串为 `0`；非空按 `\n` 计数） |
-| `bytes` | `INTEGER NOT NULL` | `INTEGER NOT NULL` | 正文 UTF-8 字节数 |
+| `lines` | `INTEGER NOT NULL` | `INTEGER NOT NULL` | 逻辑行数（空串或二进制为 `0`；非空文本按 `\n` 计数） |
+| `bytes` | `INTEGER NOT NULL` | `INTEGER NOT NULL` | 正文 UTF-8 字节数或二进制真实字节数 |
 | `next_seq` | `INTEGER NOT NULL DEFAULT 1` | `INTEGER NOT NULL DEFAULT 1` | 单调递增序号计数器（供 `appendFile` 原子取号） |
 | `deleted_at` | `TIMESTAMPTZ` | `TEXT` | 软删时间戳（历史快照保留） |
-| `search_tsv` | `TSVECTOR` | — | PG 驱动专用：同事务生成的 `jieba` 预分词向量，挂 `GIN (search_tsv)` |
+| `search_tsv` | `TSVECTOR` | — | PG 驱动专用：同事务生成的 `jieba` 预分词向量（二进制文件索引标题/标签/文件名），挂 `GIN (search_tsv)` |
 | `created_at` / `updated_at` | `TIMESTAMPTZ NOT NULL` | `TEXT NOT NULL` | UTC 时间戳 |
 | `created_by` / `updated_by` | `TEXT NOT NULL` | `TEXT NOT NULL` | 写入者 `actor` |
 
@@ -72,6 +76,7 @@ Vellum 中所有文档资产均按三级坐标唯一寻址：
 |---|---|---|---|
 | `tenant` / `namespace` / `entry_id` / `filename` | `TEXT NOT NULL` | `TEXT NOT NULL` | 对应文件坐标 |
 | `revision` | `INTEGER NOT NULL` | `INTEGER NOT NULL` | 快照对应的文件版本号 |
+| `content_kind` / `mime_type` / `sha256` / `blob_key` | 同 `files` | 同 `files` | 该版本类型、MIME、摘要与内容寻址对象键 |
 | `body` / `lines` / `bytes` | 同 `files` | 同 `files` | 该版本完整正文与统计 |
 | `created_at` / `updated_at` / `created_by` / `updated_by` | 同 `files` | 同 `files` | 该版本原始审计信息 |
 

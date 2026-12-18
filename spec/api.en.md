@@ -18,12 +18,26 @@ export interface NamespaceConfig {
   uniqueTitle?: boolean;
   /** Default filename for single-file DocumentAPI (default: "content.md") */
   defaultFilename?: string;
-  /** Maximum UTF-8 byte length per file body (default: 1 MiB) */
+  /** Maximum UTF-8 byte length per text file body (default: 1 MiB) */
   maxBodyBytes?: number;
+  /** Maximum byte length per binary file payload (default: 100 MiB) */
+  maxBinaryBytes?: number;
+}
+
+export interface S3BlobStoreConfig {
+  driver: "s3";
+  endpoint: string;
+  region: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  prefix?: string;
+  forcePathStyle?: boolean;
 }
 
 export interface VellumOptions {
   storage: VellumDriverConfig;
+  blobs?: BlobStore | S3BlobStoreConfig;
   namespaces?: Record<string, NamespaceConfig>;
   search?: SearchBackend;
   clock?: () => Date;
@@ -71,15 +85,18 @@ Designed for container-based products such as Folio Cases (obtained via `vellum.
 - `listEntries(actor, filter?)`: `{ archived?, includeArchived?, tag?, metaFilter?, updatedSince?, limit?, cursor? }` → `{ items: EntryRecord[], nextCursor: string | null }`
   - `metaFilter` supports equality and array containment matching (pushed down to PG `JSONB @>` GIN indexes).
 
-### 3.2 File Content & Snapshot Operations
-- `listFiles(actor, entryId, opts?)` → `FileMetaRecord[]` (lightweight metadata without `body`)
-- `readFile(actor, entryId, filename, opts?)`: `{ startLine?, endLine?, maxLines?, maxBytes?, atRevision? }` → `FileReadResult` (1-based line slicing, `totalLines`, `hasMore`)
-- `writeFile(actor, entryId, filename, input)`: `{ body, expectedRevision?, maintenance? }` → `FileWriteReceipt` (omit `expectedRevision` only when creating a new file)
-- `editFile(actor, entryId, filename, input)`: `{ edits: EditOp[], expectedRevision, maintenance? }` → `FileWriteReceipt`
-- `appendFile(actor, entryId, filename, input)`: `{ format: (seq: number, now: Date) => string, validate?: (currentBody: string) => void, maintenance? }` → `{ receipt: FileWriteReceipt, seq: number }`
-  - Keeps **product formatting & domain validation** in the upper layer (e.g., Folio validating `supersedes` in `validate` and rendering `#n` entries in `format`), while Vellum guarantees **transaction serialization and contiguous `next_seq` allocation**.
-- `deleteFile(actor, entryId, filename, input)`: `{ expectedRevision, maintenance? }` → soft-deletes file and records snapshot
+### 3.2 File Content, Binary Blobs & Snapshot Operations
+- `listFiles(actor, entryId, opts?)`: `{ includeDeleted?, prefix? }` → `FileMetaRecord[]` (lightweight metadata without `body`, including `contentKind`, `mimeType`, `sha256`; literal `prefix` filter on virtual paths)
+- `getFileMeta(actor, entryId, filename, opts?)` → `FileMetaRecord | null` (inspect kind/version metadata without loading text body or S3 bytes)
+- `readFile(actor, entryId, filename, opts?)`: `{ startLine?, endLine?, maxLines?, maxBytes?, atRevision? }` → `FileReadResult` (text only; throws `BINARY_FILE` on binary files)
+- `writeFile(actor, entryId, filename, input)`: `{ body, expectedRevision?, maintenance? }` → `FileWriteReceipt` (omit `expectedRevision` only when creating a new file; throws `CONTENT_KIND_MISMATCH` if live file is binary)
+- `editFile(actor, entryId, filename, input)`: `{ edits: EditOp[], expectedRevision, maintenance? }` → `FileWriteReceipt` (throws `BINARY_FILE` on binary files)
+- `appendFile(actor, entryId, filename, input)`: `{ format: (seq: number, now: Date) => string, validate?: (currentBody: string) => void, maintenance? }` → `{ receipt: FileWriteReceipt, seq: number }` (throws `BINARY_FILE` on binary files)
+- `writeBinaryFile(actor, entryId, filename, input)`: `{ data: Uint8Array | AsyncIterable<Uint8Array>, mimeType?, expectedRevision?, maintenance? }` → `FileWriteReceipt` (pre-checks CAS → streams/hashes/enforces `maxBinaryBytes` → idempotent content-addressed S3 put → DB tx re-checks CAS & writes `files`/`snapshots`)
+- `readBinaryFile(actor, entryId, filename, opts?)`: `{ atRevision? }` → `BinaryFileReadResult` (`stream`, `mimeType`, `sha256`, `bytes`; supports historical `atRevision` even after soft-delete)
+- `deleteFile(actor, entryId, filename, input)`: `{ expectedRevision, maintenance? }` → soft-deletes text or binary file while preserving snapshots
 - `listSnapshots(actor, entryId, filename)` → snapshot metadata list ordered by `revision DESC`
+- Maintenance root API: `vellum.listReferencedBlobKeys({ tenant? })` → returns distinct non-null `blob_key` values across `files ∪ snapshots` for offline orphan GC.
 
 ---
 
@@ -162,6 +179,9 @@ All domain failures throw `VellumError(code, message, details?)`:
 | `TITLE_CONFLICT` | Duplicate live title within `(tenant, namespace)` when `uniqueTitle: true` | `{ existing_id?: string }` |
 | `EDIT_NOT_FOUND` | An `old` snippet in `editFile` / `editDocBody` was not found | `{ edit_index: number }` |
 | `EDIT_AMBIGUOUS` | An `old` snippet matched multiple locations | `{ edit_index: number, matching_lines: number[] }` |
+| `BINARY_FILE` | Calling text-only `readFile` / `editFile` / `appendFile` on a binary file | `{ content_kind?, mime_type?, bytes?, sha256?, revision? }` |
+| `CONTENT_KIND_MISMATCH` | `writeFile` targeting a live binary file, or `writeBinaryFile` / `readBinaryFile` targeting a text file | `{ current_revision? }` |
+| `STORAGE_UNAVAILABLE` | `blobs` store unconfigured or underlying S3 backend unavailable / missing object | — |
 | `UNAUTHORIZED` | Missing, invalid, or revoked token | — |
 | `TOKEN_EXPIRED` | Token past `expires_at` | `{ expired_at: string }` |
 | `FORBIDDEN` | Read-only scope on write, or namespace outside credential allowlist | — |

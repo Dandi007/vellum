@@ -56,7 +56,13 @@ export interface DriverOps {
 
   // Files & Snapshots
   getFile(tenant: string, namespace: string, entryId: string, filename: string, includeDeleted?: boolean): Promise<FileRecord | null>;
-  listFiles(tenant: string, namespace: string, entryId: string, includeDeleted?: boolean): Promise<FileMetaRecord[]>;
+  listFiles(
+    tenant: string,
+    namespace: string,
+    entryId: string,
+    includeDeleted?: boolean,
+    prefix?: string,
+  ): Promise<FileMetaRecord[]>;
   listFilesWithBody(tenant: string, namespace: string, entryId: string, includeDeleted?: boolean): Promise<FileRecord[]>;
   upsertFileAndSnapshot(params: UpsertFileParams): Promise<void>;
   softDeleteFile(
@@ -94,6 +100,7 @@ export interface StorageDriver extends DriverOps {
   listTokens(filter?: { tenant?: string; actor?: string }): Promise<TokenSummary[]>;
 
   // Streaming export / import / digests
+  listReferencedBlobKeys(filter?: { tenant?: string }): Promise<Set<string>>;
   exportRows(filter?: { tenant?: string; namespace?: string; includeTokens?: boolean }): AsyncIterable<ExportRow>;
   importRows(
     rows: AsyncIterable<ExportRow> | Iterable<ExportRow>,

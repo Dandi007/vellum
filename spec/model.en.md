@@ -14,7 +14,7 @@ Every asset in Vellum is addressed by three mandatory coordinates:
 |---|---|---|
 | `tenant` | Lowercase kebab-case (`^[a-z0-9][a-z0-9-]{0,63}$`) | Hard multi-tenant boundary; zero cross-tenant visibility or mutation |
 | `namespace` | Lowercase kebab-case (`^[a-z0-9][a-z0-9-]{0,63}$`) | Product/collection boundary (e.g., `case`, `memory`, `wiki`); allows multiple products to share one database safely |
-| `id` | Immutable string (≤ 128 chars, no whitespace/control chars) | Stable entity identifier (products may supply prefixed IDs such as `c-xxxxxx`, `m-xxxxxx`, `w-xxxxxx`) |
+| `id` | Immutable string (≤ 128 chars, no whitespace, `/`, `\`, or control chars) | Stable entity identifier (products may supply prefixed IDs such as `c-xxxxxx`, `m-xxxxxx`, `w-xxxxxx`) |
 
 ---
 
@@ -44,21 +44,25 @@ Every asset in Vellum is addressed by three mandatory coordinates:
 - PostgreSQL attribute indexes: `GIN (tags)` and `GIN (meta jsonb_path_ops)`
 - **Optional Unique Title Constraint**: for namespaces configured with `uniqueTitle: true` (e.g., `wiki`), enforce unique `(tenant, namespace, title)` among live rows (`WHERE deleted_at IS NULL`) via partial unique index in both PG and SQLite so soft-deleted entries release their title.
 
-### 2.2 `files` (Flat Text Files & Content Table)
+### 2.2 `files` (Virtual-Path Text & Binary File Metadata Table)
 
 | Column | PostgreSQL 16 | SQLite | Notes |
 |---|---|---|---|
 | `tenant` | `TEXT NOT NULL` | `TEXT NOT NULL` | Owning tenant |
 | `namespace` | `TEXT NOT NULL` | `TEXT NOT NULL` | Owning namespace |
 | `entry_id` | `TEXT NOT NULL` | `TEXT NOT NULL` | Foreign key to `entries.id` (`ON DELETE CASCADE`) |
-| `filename` | `TEXT NOT NULL` | `TEXT NOT NULL` | Single-level flat name (1–255 chars; forbids `/`, `\`, `.`, `..`, control chars); single-file mode defaults to `content.md` (configurable per namespace) |
-| `body` | `TEXT NOT NULL` | `TEXT NOT NULL` | UTF-8 plain text (no NUL bytes; configurable max bytes per namespace, default `1 MiB`) |
+| `filename` | `TEXT NOT NULL` | `TEXT NOT NULL` | S3-style relative virtual path (1–512 chars total, 1–255 per segment; `/` allowed; forbids leading/trailing `/`, `//`, `.`, `..`, `\`, control chars; no directory table); single-file mode defaults to `content.md` |
+| `content_kind` | `TEXT NOT NULL DEFAULT 'text'` | `TEXT NOT NULL DEFAULT 'text'` | `'text'` or `'binary'` (see [ADR-0004](../adr/0004-virtual-paths-and-s3-binary-blobs.en.md)) |
+| `mime_type` | `TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8'` | `TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8'` | Content MIME type (`application/octet-stream` default for binary) |
+| `sha256` | `TEXT` | `TEXT` | 64-char lowercase SHA-256 hex digest for binary files (`NULL` for text) |
+| `blob_key` | `TEXT` | `TEXT` | Tenant-scoped content-addressed object key `<tenant>/sha256/<ab>/<cd>/<sha256>` (`NULL` for text) |
+| `body` | `TEXT NOT NULL` | `TEXT NOT NULL` | UTF-8 plain text (no NUL bytes, default max `1 MiB`; empty string `''` for binary rows) |
 | `revision` | `INTEGER NOT NULL` | `INTEGER NOT NULL` | Independent per-file revision (starts at `1`, increments by `1`) |
-| `lines` | `INTEGER NOT NULL` | `INTEGER NOT NULL` | Logical line count (`0` for empty body) |
-| `bytes` | `INTEGER NOT NULL` | `INTEGER NOT NULL` | UTF-8 byte length |
+| `lines` | `INTEGER NOT NULL` | `INTEGER NOT NULL` | Logical line count (`0` for empty or binary) |
+| `bytes` | `INTEGER NOT NULL` | `INTEGER NOT NULL` | UTF-8 byte length or binary payload byte length |
 | `next_seq` | `INTEGER NOT NULL DEFAULT 1` | `INTEGER NOT NULL DEFAULT 1` | Atomic monotonic sequence counter for `appendFile` |
 | `deleted_at` | `TIMESTAMPTZ` | `TEXT` | Soft-deletion timestamp (snapshots preserved) |
-| `search_tsv` | `TSVECTOR` | — | PG driver only: transactional `jieba`-tokenized vector indexed with `GIN (search_tsv)` |
+| `search_tsv` | `TSVECTOR` | — | PG driver only: transactional `jieba`-tokenized vector (binary rows index title/tags/filename) indexed with `GIN (search_tsv)` |
 | `created_at` / `updated_at` | `TIMESTAMPTZ NOT NULL` | `TEXT NOT NULL` | UTC timestamps |
 | `created_by` / `updated_by` | `TEXT NOT NULL` | `TEXT NOT NULL` | Audit actors |
 
@@ -72,6 +76,7 @@ Every asset in Vellum is addressed by three mandatory coordinates:
 |---|---|---|---|
 | `tenant` / `namespace` / `entry_id` / `filename` | `TEXT NOT NULL` | `TEXT NOT NULL` | File coordinates |
 | `revision` | `INTEGER NOT NULL` | `INTEGER NOT NULL` | Snapshot file revision |
+| `content_kind` / `mime_type` / `sha256` / `blob_key` | Same as `files` | Same as `files` | Kind, MIME, digest, and content-addressed blob key at `revision` |
 | `body` / `lines` / `bytes` | Same as `files` | Same as `files` | Complete content & metrics at `revision` |
 | `created_at` / `updated_at` / `created_by` / `updated_by` | Same as `files` | Same as `files` | Original provenance |
 

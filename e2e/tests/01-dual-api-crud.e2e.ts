@@ -223,8 +223,21 @@ for (const driver of activeDrivers()) {
 
       const { entry } = await tiny.createEntry(actor, { title: "Validation Entry" });
 
-      // Invalid filenames
-      for (const badName of ["", ".", "..", "a/b.md", "a\\b.md", "bad\nname.md", "a".repeat(256)]) {
+      // Invalid filenames (v0.2 allows normalized relative '/' paths, still rejects traversal/empty/leading/trailing/backslash)
+      for (const badName of [
+        "",
+        ".",
+        "..",
+        "/abs.md",
+        "dir/",
+        "a//b.md",
+        "a/./b.md",
+        "a/../b.md",
+        "a\\b.md",
+        "bad\nname.md",
+        "a".repeat(256),
+        `${"a/".repeat(256)}x.md`,
+      ]) {
         await expectVellumError(
           tiny.writeFile(actor, entry.id, badName, { body: "ok" }),
           "INVALID_INPUT",

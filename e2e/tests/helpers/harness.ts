@@ -7,9 +7,12 @@ import { Client } from "pg";
 import { expect } from "vitest";
 import {
   openVellum,
+  S3BlobStore,
   VellumError,
   type ActorContext,
+  type BlobStore,
   type NamespaceConfig,
+  type S3BlobStoreConfig,
   type SearchBackend,
   type Vellum,
   type VellumDriverConfig,
@@ -46,6 +49,38 @@ export function stateDir(): string {
   return dir;
 }
 
+export function s3BlobConfig(prefix?: string): S3BlobStoreConfig {
+  const endpoint = process.env["VELLUM_E2E_S3_ENDPOINT"];
+  if (!endpoint) throw new Error("VELLUM_E2E_S3_ENDPOINT is required for S3 E2E tests");
+  return {
+    driver: "s3",
+    endpoint,
+    region: process.env["VELLUM_E2E_S3_REGION"] ?? "us-east-1",
+    bucket: process.env["VELLUM_E2E_S3_BUCKET"] ?? "vellum-e2e",
+    accessKeyId: process.env["VELLUM_E2E_S3_ACCESS_KEY"] ?? "vellum_e2e_key",
+    secretAccessKey: process.env["VELLUM_E2E_S3_SECRET_KEY"] ?? "vellum_e2e_secret",
+    prefix: prefix ?? "",
+    forcePathStyle: true,
+  };
+}
+
+export async function ensureE2eS3Bucket(prefix?: string): Promise<S3BlobStore> {
+  const store = new S3BlobStore(s3BlobConfig(prefix));
+  await store.ensureBucket();
+  return store;
+}
+
+export async function readStreamToBuffer(stream: ReadableStream<Uint8Array>): Promise<Buffer> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) chunks.push(value);
+  }
+  return Buffer.concat(chunks);
+}
+
 export const DEFAULT_NAMESPACES: Record<string, NamespaceConfig> = {
   case: { uniqueTitle: false, defaultFilename: "index.md", maxBodyBytes: 1024 * 1024 },
   memory: { uniqueTitle: false, defaultFilename: "content.md", maxBodyBytes: 1024 * 1024 },
@@ -58,7 +93,12 @@ export interface DriverContext {
   dbPath?: string;
   pgSchema?: string;
   vellum: Vellum;
-  reopen(opts?: { namespaces?: Record<string, NamespaceConfig>; search?: SearchBackend; clock?: () => Date }): Promise<Vellum>;
+  reopen(opts?: {
+    namespaces?: Record<string, NamespaceConfig>;
+    blobs?: BlobStore | S3BlobStoreConfig;
+    search?: SearchBackend;
+    clock?: () => Date;
+  }): Promise<Vellum>;
   cleanup(): Promise<void>;
 }
 
@@ -67,6 +107,7 @@ export async function createIsolatedDriver(
   opts?: {
     prefix?: string;
     namespaces?: Record<string, NamespaceConfig>;
+    blobs?: BlobStore | S3BlobStoreConfig;
     search?: SearchBackend;
     clock?: () => Date;
     fixedSqlitePath?: string;
@@ -92,6 +133,7 @@ export async function createIsolatedDriver(
 
   let current = await openVellum({
     storage,
+    blobs: opts?.blobs,
     namespaces,
     search: opts?.search,
     clock: opts?.clock,
@@ -109,6 +151,7 @@ export async function createIsolatedDriver(
       await current.close();
       current = await openVellum({
         storage,
+        blobs: reopenOpts?.blobs ?? opts?.blobs,
         namespaces: reopenOpts?.namespaces ?? namespaces,
         search: reopenOpts?.search ?? opts?.search,
         clock: reopenOpts?.clock ?? opts?.clock,

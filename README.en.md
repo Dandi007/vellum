@@ -31,7 +31,7 @@ Vellum embraces *honest minimalism*—just **4 core tables**:
 | Table | Role | Key Capabilities |
 |---|---|---|
 | `entries` | Logical entity & hot metadata table | `(tenant, namespace, id)` isolation, `title`, `archived`, `tags`, `meta` (JSONB), independent `revision`, optional per-namespace unique title |
-| `files` | Flat text files & content table | Flat `filename`, `body`, independent `revision`, `lines`/`bytes`, atomic `next_seq`, transactional FTS index |
+| `files` | Virtual-path text & binary metadata table | S3-style relative path `filename` (with `prefix` filtering), `content_kind`/`mime_type`/`sha256`/`blob_key`, independent `revision`, atomic `next_seq`, transactional FTS (binary payloads stored in pluggable S3 `BlobStore`) |
 | `snapshots` | Full historical snapshots | Captures complete prior version in the same transaction on every write/edit/append/delete for `at_revision` reads |
 | `tokens` | Optional multi-tenant credentials | SHA-256 hashes only (zero plaintext), bound to `tenant` + `actor` + `scope` (`read\|write`) + optional `namespaces`, expiration & revocation |
 
