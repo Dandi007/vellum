@@ -5,11 +5,43 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   e2e:
     name: Dual-Driver Docker E2E (SQLite + PostgreSQL 16)
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ github.repository == 'Dandi007/vellum' &&
+          fromJSON(format('["self-hosted","linux","x64","nuc-public-{0}-{1}"]', github.run_id, github.run_attempt)) ||
+          'ubuntu-latest' }}
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - name: Load verified offline Docker dependencies
+        if: github.repository == 'Dandi007/vellum'
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/deps"
+          mkdir "$tools"
+          sudo cat /dev/disk/by-id/virtio-nucci-deps | tar -xf - -C "$tools"
+          sha256sum -c "$tools/lock.sha256"
+          test ! -e package-lock.json && test ! -e e2e/package-lock.json || exit 1
+          docker load -i "$tools/images.tar"
+          while read -r digest name; do
+            test "$(docker image inspect --format '{{.Id}}' "$name")" = "$digest"
+          done < "$tools/images.txt"
+          docker tag nucci/node24:e1582112fb9f node:24.22.1-bookworm-slim
+          docker tag nucci/postgres16:c0c2d70236c5 postgres:16-alpine
+          echo E2E_OFFLINE=1 >> "$GITHUB_ENV"
+
       - name: Run full pure-Docker dual-driver E2E suite
         run: make e2e
