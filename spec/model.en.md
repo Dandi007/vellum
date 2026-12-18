@@ -14,7 +14,7 @@ Every asset in Vellum is addressed by three mandatory coordinates:
 |---|---|---|
 | `tenant` | Lowercase kebab-case (`^[a-z0-9][a-z0-9-]{0,63}$`) | Hard multi-tenant boundary; zero cross-tenant visibility or mutation |
 | `namespace` | Lowercase kebab-case (`^[a-z0-9][a-z0-9-]{0,63}$`) | Product/collection boundary (e.g., `case`, `memory`, `wiki`); allows multiple products to share one database safely |
-| `id` | Immutable string (≤ 128 chars, no whitespace, `/`, `\`, or control chars) | Stable entity identifier (products may supply prefixed IDs such as `c-xxxxxx`, `m-xxxxxx`, `w-xxxxxx`) |
+| `id` | Immutable string (≤ 128 chars, no whitespace or control chars) | Stable entity identifier (products may supply prefixed IDs such as `c-xxxxxx`, `m-xxxxxx`, `w-xxxxxx`; `computeDigests` percent-encodes `id` so legacy `/` IDs never collide with virtual-path filenames) |
 
 ---
 

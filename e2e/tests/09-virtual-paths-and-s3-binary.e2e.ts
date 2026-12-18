@@ -78,9 +78,28 @@ for (const driver of activeDrivers()) {
       const emojiPrefix = await cases.listFiles(actor, entry.id, { prefix: "📷/" });
       expect(emojiPrefix.map((f) => f.filename)).toEqual(["📷/image.txt"]);
 
-      // Entry IDs containing '/' or '\' MUST be rejected to keep digest & URL coordinates injective
-      await expectVellumError(cases.createEntry(actor, { id: "a/b", title: "Bad Slash ID" }), "INVALID_INPUT");
-      await expectVellumError(cases.createEntry(actor, { id: "a\\b", title: "Bad Backslash ID" }), "INVALID_INPUT");
+      // Entry IDs containing '/' (legacy v0.1.4 compatibility) MUST NOT collide with nested filenames in computeDigests
+      await cases.createEntry(actor, {
+        id: "a/b",
+        title: "Legacy Slash ID",
+        initialFiles: [{ filename: "c", body: "entry-ab-file-c" }],
+      });
+      await cases.createEntry(actor, {
+        id: "a",
+        title: "Nested File Entry",
+        initialFiles: [{ filename: "b/c", body: "entry-a-file-bc" }],
+      });
+      const beforeDigest = await ctx.vellum.computeDigests({ tenant: "acme", namespace: "case" });
+      expect(beforeDigest.fileDigests["acme/case/a%2Fb/c"]?.revision).toBe(1);
+      expect(beforeDigest.fileDigests["acme/case/a/b/c"]?.revision).toBe(1);
+      expect(beforeDigest.snapshotDigests["acme/case/a%2Fb/c@1"]).toBeDefined();
+      expect(beforeDigest.snapshotDigests["acme/case/a/b/c@1"]).toBeDefined();
+      expect(beforeDigest.snapshotDigests["acme/case/a%2Fb/c@1"]).not.toBe(
+        beforeDigest.snapshotDigests["acme/case/a/b/c@1"],
+      );
+      await cases.writeFile(actor, "a/b", "c", { body: "entry-ab-file-c-v2", expectedRevision: 1 });
+      const afterDigest = await ctx.vellum.computeDigests({ tenant: "acme", namespace: "case" });
+      expect(afterDigest).not.toEqual(beforeDigest);
 
       // Nested edits & reads work identically to root files
       const edited = await cases.editFile(actor, entry.id, "phase4/inputs/C1.md", {
@@ -257,6 +276,25 @@ for (const driver of activeDrivers()) {
         await tamperDst.cleanup();
       }
 
+      // Tampered import row where snapshot rev === file.revision disagrees with file content MUST be rejected
+      const mismatchedSnap = structuredClone(exported);
+      const mismatchEntry = mismatchedSnap.find((r) => r.kind === "entry");
+      if (mismatchEntry && mismatchEntry.kind === "entry") {
+        const binFile = mismatchEntry.files.find((f) => f.filename === "phase4/inputs/C1.png");
+        const snapRev2 = binFile?.snapshots.find((s) => s.revision === 2);
+        if (snapRev2) {
+          snapRev2.sha256 = sha1;
+          snapRev2.blobKey = `acme/sha256/${sha1.slice(0, 2)}/${sha1.slice(2, 4)}/${sha1}`;
+          snapRev2.bytes = pngV1.byteLength;
+        }
+      }
+      const mismatchDst = await createIsolatedDriver(driver, { prefix: "s3bin_mismatch", blobs: s3BlobConfig(s3Prefix) });
+      try {
+        await expectVellumError(mismatchDst.vellum.importRows(mismatchedSnap), "INVALID_INPUT");
+      } finally {
+        await mismatchDst.cleanup();
+      }
+
       const dstCtx = await createIsolatedDriver(driver, { prefix: "s3bin_dst", blobs: s3BlobConfig(s3Prefix) });
       try {
         const rep = await dstCtx.vellum.importRows(exported);
@@ -278,11 +316,15 @@ for (const driver of activeDrivers()) {
       let barrierCount = 0;
       let releaseBarrier: (() => void) | null = null;
       let barrierEnabled = false;
+      let holdHeadPromise: Promise<void> | null = null;
       let simulateShortRead = false;
 
       const controlledStore: BlobStore = {
         kind: "memory-controlled",
         async head(key) {
+          if (holdHeadPromise) {
+            await holdHeadPromise;
+          }
           if (barrierEnabled) {
             barrierCount += 1;
             if (barrierCount === 1) {
@@ -381,7 +423,7 @@ for (const driver of activeDrivers()) {
       const snaps = await cases.listSnapshots(actor, entry.id, "reuse.bin");
       expect(snaps.map((s) => s.revision)).toEqual([2, 1]);
 
-      // Regression 4: Outside non-tx read MUST NOT see uncommitted writes from an open transaction that rolls back
+      // Regression 4: Outside non-tx read AND exportRows MUST NOT see uncommitted writes from an open transaction that rolls back
       await expect(
         v.withTransaction(async (tx) => {
           await tx.entries("case").writeBinaryFile(actor, entry.id, "uncommitted.bin", {
@@ -389,10 +431,42 @@ for (const driver of activeDrivers()) {
           });
           // Root API (outside tx) must NOT see uncommitted row on EITHER SQLite or PostgreSQL
           await expectVellumError(cases.readBinaryFile(actor, entry.id, "uncommitted.bin"), "NOT_FOUND");
+          const leakedFiles: string[] = [];
+          for await (const row of v.exportRows({ tenant: "acme", namespace: "case" })) {
+            if (row.kind === "entry" && row.id === entry.id) {
+              leakedFiles.push(...row.files.map((f) => f.filename));
+            }
+          }
+          expect(leakedFiles).not.toContain("uncommitted.bin");
           throw new Error("abort-tx");
         }),
       ).rejects.toThrow("abort-tx");
       await expectVellumError(cases.readBinaryFile(actor, entry.id, "uncommitted.bin"), "NOT_FOUND");
+
+      // Regression 4b (SQLite :memory:): root reads & exportRows during active tx MUST reject instead of dirty-reading
+      if (driver === "sqlite") {
+        const memVellum = await openVellum({ storage: { driver: "sqlite", path: ":memory:" } });
+        try {
+          const memCases = memVellum.entries("case");
+          const { entry: memEntry } = await memCases.createEntry(actor, { title: "Mem Tx Isolation" });
+          await expect(
+            memVellum.withTransaction(async (tx) => {
+              await tx.entries("case").writeFile(actor, memEntry.id, "dirty.md", { body: "uncommitted" });
+              await expectVellumError(memCases.readFile(actor, memEntry.id, "dirty.md"), "INVALID_INPUT");
+              const exportAttempt = (async () => {
+                for await (const _row of memVellum.exportRows()) {
+                  // should not yield
+                }
+              })();
+              await expectVellumError(exportAttempt, "INVALID_INPUT");
+              throw new Error("abort-mem");
+            }),
+          ).rejects.toThrow("abort-mem");
+          await expectVellumError(memCases.readFile(actor, memEntry.id, "dirty.md"), "NOT_FOUND");
+        } finally {
+          await memVellum.close();
+        }
+      }
 
       // Regression 6: Short read / truncated stream MUST fail with STORAGE_UNAVAILABLE instead of returning 0 bytes
       simulateShortRead = true;
@@ -401,6 +475,47 @@ for (const driver of activeDrivers()) {
       const shortSnap = await cases.readBinaryFile(actor, entry.id, "reuse.bin", { atRevision: 1 });
       await expect(readStreamToBuffer(shortSnap.stream)).rejects.toMatchObject({ code: "STORAGE_UNAVAILABLE" });
       simulateShortRead = false;
+
+      // Regression 8 (P1-1): Promise.all early failure inside withTransaction MUST NOT allow queued text or delayed binary writes to escape after rollback
+      await cases.writeFile(actor, entry.id, "base.md", { body: "v1" });
+      let pendingBinaryPromise: Promise<unknown> | undefined;
+      let releaseHead!: () => void;
+      holdHeadPromise = new Promise<void>((resolve) => {
+        releaseHead = resolve;
+      });
+      await expectVellumError(
+        v.withTransaction(async (tx) => {
+          const txCases = tx.entries("case");
+          pendingBinaryPromise = txCases.writeBinaryFile(actor, entry.id, "escaped.bin", {
+            data: Buffer.from("delayed-escape"),
+          });
+          await Promise.all([
+            txCases.writeFile(actor, entry.id, "base.md", { expectedRevision: 99, body: "stale" }),
+            txCases.writeFile(actor, entry.id, "escaped1.md", { body: "1" }),
+            txCases.writeFile(actor, entry.id, "escaped2.md", { body: "2" }),
+            pendingBinaryPromise,
+          ]);
+        }),
+        "REVISION_CONFLICT",
+      );
+      // Release delayed head() AFTER rollback and ensure the orphaned promise rejects and commits nothing
+      releaseHead();
+      holdHeadPromise = null;
+      await Promise.allSettled([pendingBinaryPromise]);
+      await expectVellumError(cases.readFile(actor, entry.id, "escaped1.md"), "NOT_FOUND");
+      await expectVellumError(cases.readFile(actor, entry.id, "escaped2.md"), "NOT_FOUND");
+      await expectVellumError(cases.readBinaryFile(actor, entry.id, "escaped.bin"), "NOT_FOUND");
+
+      // Regression 9 (P1-5): writeBinaryFile MUST reject when existing content-addressed blob head() reports mismatched byte length
+      const payloadZ = Buffer.from("Z");
+      const shaZ = sha256Buf(payloadZ);
+      const keyZ = `acme/sha256/${shaZ.slice(0, 2)}/${shaZ.slice(2, 4)}/${shaZ}`;
+      storeMap.set(keyZ, { bytes: Buffer.alloc(0), contentType: "application/octet-stream" });
+      await expectVellumError(
+        cases.writeBinaryFile(actor, entry.id, "corrupt-existing.bin", { data: payloadZ }),
+        "STORAGE_UNAVAILABLE",
+      );
+      await expectVellumError(cases.readBinaryFile(actor, entry.id, "corrupt-existing.bin"), "NOT_FOUND");
     });
 
     it("returns STORAGE_UNAVAILABLE for binary ops when blobs is unconfigured while text ops keep working", async () => {
@@ -455,6 +570,9 @@ for (const driver of activeDrivers()) {
           INSERT INTO entries VALUES ('acme','case','c-old','Legacy Case',0,'[]','{}',1,0,NULL,'${now}','${now}','user:legacy','user:legacy');
           INSERT INTO files VALUES ('acme','case','c-old','index.md','legacy body',1,1,11,1,NULL,'${now}','${now}','user:legacy','user:legacy');
           INSERT INTO snapshots VALUES ('acme','case','c-old','index.md',1,'legacy body',1,11,'${now}','${now}','user:legacy','user:legacy');
+          INSERT INTO entries VALUES ('acme','case','a/b','Legacy Slash Entry',0,'[]','{}',1,0,NULL,'${now}','${now}','user:legacy','user:legacy');
+          INSERT INTO files VALUES ('acme','case','a/b','c','slash body',1,1,10,1,NULL,'${now}','${now}','user:legacy','user:legacy');
+          INSERT INTO snapshots VALUES ('acme','case','a/b','c',1,'slash body',1,10,'${now}','${now}','user:legacy','user:legacy');
         `);
         db.close();
 
@@ -466,6 +584,8 @@ for (const driver of activeDrivers()) {
           const read = await upgraded.entries("case").readFile(actor, "c-old", "index.md");
           expect(read.body).toBe("legacy body");
           expect(read.contentKind).toBe("text");
+          const readSlash = await upgraded.entries("case").readFile(actor, "a/b", "c");
+          expect(readSlash.body).toBe("slash body");
           const bin = await upgraded.entries("case").writeBinaryFile(actor, "c-old", "legacy/asset.bin", {
             data: Buffer.from([9, 8, 7]),
           });
@@ -504,6 +624,9 @@ for (const driver of activeDrivers()) {
             INSERT INTO "${schema}"."entries" VALUES ('acme','case','c-old','Legacy Case',false,'{}','{}'::jsonb,1,false,NULL,'${now}','${now}','user:legacy','user:legacy');
             INSERT INTO "${schema}"."files" VALUES ('acme','case','c-old','index.md','legacy body',1,1,11,1,NULL,NULL,'${now}','${now}','user:legacy','user:legacy');
             INSERT INTO "${schema}"."snapshots" VALUES ('acme','case','c-old','index.md',1,'legacy body',1,11,'${now}','${now}','user:legacy','user:legacy');
+            INSERT INTO "${schema}"."entries" VALUES ('acme','case','a/b','Legacy Slash Entry',false,'{}','{}'::jsonb,1,false,NULL,'${now}','${now}','user:legacy','user:legacy');
+            INSERT INTO "${schema}"."files" VALUES ('acme','case','a/b','c','slash body',1,1,10,1,NULL,NULL,'${now}','${now}','user:legacy','user:legacy');
+            INSERT INTO "${schema}"."snapshots" VALUES ('acme','case','a/b','c',1,'slash body',1,10,'${now}','${now}','user:legacy','user:legacy');
           `);
         } finally {
           await client.end();
@@ -517,6 +640,8 @@ for (const driver of activeDrivers()) {
           const read = await upgraded.entries("case").readFile(actor, "c-old", "index.md");
           expect(read.body).toBe("legacy body");
           expect(read.contentKind).toBe("text");
+          const readSlash = await upgraded.entries("case").readFile(actor, "a/b", "c");
+          expect(readSlash.body).toBe("slash body");
           const bin = await upgraded.entries("case").writeBinaryFile(actor, "c-old", "legacy/asset.bin", {
             data: Buffer.from([9, 8, 7]),
           });

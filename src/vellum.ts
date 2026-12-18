@@ -217,14 +217,24 @@ function createEntryApi(
   ops: DriverOps,
   inTx: boolean,
   rawNamespace: string,
-  serializeInTx?: <T>(fn: () => Promise<T>) => Promise<T>,
+  txControl?: {
+    serialize: <T>(fn: () => Promise<T>) => Promise<T>;
+    assertOpen: () => void;
+  },
 ): EntryAPI {
   const namespace = validateNamespace(rawNamespace);
   const nsConfig = rt.namespaces[namespace];
   const uniqueTitle = Boolean(nsConfig?.uniqueTitle);
 
-  const runTx = <T>(fn: (tx: DriverOps) => Promise<T>): Promise<T> =>
-    inTx ? (serializeInTx ? serializeInTx(() => fn(ops)) : fn(ops)) : rt.driver.withTransaction(fn);
+  const runTx = <T>(fn: (tx: DriverOps) => Promise<T>): Promise<T> => {
+    if (inTx) {
+      if (txControl) {
+        return txControl.serialize(() => fn(ops));
+      }
+      return fn(ops);
+    }
+    return rt.driver.withTransaction(fn);
+  };
 
   return {
     namespace,
@@ -944,7 +954,14 @@ function createEntryApi(
 
       // Content-addressed immutable upload (idempotent across retries & concurrent identical blobs)
       const existingBlob = await rt.blobs.head(blobKey);
-      if (!existingBlob.exists) {
+      if (existingBlob.exists) {
+        if (existingBlob.bytes !== undefined && existingBlob.bytes !== payload.bytes) {
+          throw new VellumError(
+            "STORAGE_UNAVAILABLE",
+            `Existing blob '${blobKey}' size mismatch: expected ${payload.bytes}, got ${existingBlob.bytes}`,
+          );
+        }
+      } else {
         await rt.blobs.put({
           key: blobKey,
           body: payload.buffer,
@@ -952,6 +969,7 @@ function createEntryApi(
           sha256: payload.sha256,
         });
       }
+      txControl?.assertOpen();
 
       return runTx(async (tx) => {
         const entry = await tx.getEntry(actor.tenant, namespace, entryId, false);
@@ -1219,11 +1237,14 @@ function createDocumentApi(
   ops: DriverOps,
   inTx: boolean,
   rawNamespace: string,
-  serializeInTx?: <T>(fn: () => Promise<T>) => Promise<T>,
+  txControl?: {
+    serialize: <T>(fn: () => Promise<T>) => Promise<T>;
+    assertOpen: () => void;
+  },
 ): DocumentAPI {
   const namespace = validateNamespace(rawNamespace);
   const defaultFilename = validateFilename(rt.namespaces[namespace]?.defaultFilename ?? DEFAULT_SINGLE_FILENAME);
-  const entryApi = createEntryApi(rt, ops, inTx, namespace, serializeInTx);
+  const entryApi = createEntryApi(rt, ops, inTx, namespace, txControl);
 
   return {
     namespace,
@@ -1516,32 +1537,61 @@ export async function openVellum(options: VellumOptions): Promise<Vellum> {
     clock: options.clock ?? (() => new Date()),
   };
 
-  const makeTxSurface = (ops: DriverOps, inTx: boolean): VellumTx => {
+  const makeTxSurface = (ops: DriverOps, inTx: boolean): { surface: VellumTx; seal: () => Promise<void> } => {
+    let closed = false;
     let txTail: Promise<void> = Promise.resolve();
-    const serializeInTx = inTx
-      ? <T>(fn: () => Promise<T>): Promise<T> => {
-          const prev = txTail;
-          let release!: () => void;
-          txTail = new Promise<void>((resolve) => {
-            release = resolve;
-          });
-          return prev.then(async () => {
-            try {
-              return await fn();
-            } finally {
-              release();
-            }
-          });
+    const assertOpen = () => {
+      if (closed) {
+        throw new VellumError("INVALID_INPUT", "Transaction has already ended");
+      }
+    };
+    const txControl = inTx
+      ? {
+          assertOpen,
+          serialize<T>(fn: () => Promise<T>): Promise<T> {
+            assertOpen();
+            const prev = txTail;
+            let release!: () => void;
+            txTail = new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            return prev.then(async () => {
+              try {
+                assertOpen();
+                return await fn();
+              } finally {
+                release();
+              }
+            });
+          },
         }
       : undefined;
+    const guardedOps: DriverOps = inTx
+      ? new Proxy(ops, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (typeof val !== "function") return val;
+            return (...args: unknown[]) => {
+              assertOpen();
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          },
+        })
+      : ops;
     return {
-      entries: (ns: string) => createEntryApi(rt, ops, inTx, ns, serializeInTx),
-      docs: (ns: string) => createDocumentApi(rt, ops, inTx, ns, serializeInTx),
-      search: createSearchFn(rt, ops),
+      surface: {
+        entries: (ns: string) => createEntryApi(rt, guardedOps, inTx, ns, txControl),
+        docs: (ns: string) => createDocumentApi(rt, guardedOps, inTx, ns, txControl),
+        search: createSearchFn(rt, guardedOps),
+      },
+      async seal() {
+        closed = true;
+        await txTail;
+      },
     };
   };
 
-  const rootSurface = makeTxSurface(driver, false);
+  const rootSurface = makeTxSurface(driver, false).surface;
   const tokens = createTokenApi(rt);
 
   return {
@@ -1550,7 +1600,14 @@ export async function openVellum(options: VellumOptions): Promise<Vellum> {
     ...rootSurface,
 
     async withTransaction<T>(fn: (tx: VellumTx) => Promise<T>): Promise<T> {
-      return driver.withTransaction((txOps) => fn(makeTxSurface(txOps, true)));
+      return driver.withTransaction(async (txOps) => {
+        const txHandle = makeTxSurface(txOps, true);
+        try {
+          return await fn(txHandle.surface);
+        } finally {
+          await txHandle.seal();
+        }
+      });
     },
 
     async rebuildSearchIndex(): Promise<{ indexedFiles: number }> {

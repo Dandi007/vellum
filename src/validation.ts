@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { VellumError, type ActorContext, type EditOp, type NamespaceConfig } from "./types.js";
 
 const KEBAB_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
-const ENTRY_ID_RE = /^[^\s/\\\x00-\x1f\x7f]{1,128}$/;
+const ENTRY_ID_RE = /^[^\s\x00-\x1f\x7f]{1,128}$/;
 const PG_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
 const FILENAME_CONTROL_RE = /[\x00-\x1f\x7f\\]/;
 const MIME_TYPE_RE = /^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+(?:\s*;\s*[a-zA-Z0-9!#$&^_.+-]+=[a-zA-Z0-9!#$&^_.+"-]+)*$/;
@@ -72,11 +72,14 @@ export function validateActorContext(actor: ActorContext): ActorContext {
 
 export function validateEntryId(id: unknown): string {
   if (typeof id !== "string" || !ENTRY_ID_RE.test(id)) {
-    throw new VellumError("INVALID_INPUT", "id must be 1-128 non-whitespace characters without '/' or '\\'", {
-      field: "id",
-    });
+    throw new VellumError("INVALID_INPUT", "id must be 1-128 non-whitespace characters", { field: "id" });
   }
   return id;
+}
+
+/** Injective digest key encoding: encodes entryId so '/' in legacy entryIds can never collide with '/' in filenames */
+export function formatDigestKey(tenant: string, namespace: string, entryId: string, filename: string): string {
+  return `${tenant}/${namespace}/${encodeURIComponent(entryId)}/${filename}`;
 }
 
 export function generateEntryId(namespace: string): string {
@@ -577,6 +580,33 @@ export function validateExportRow(
             updatedBy: validateActorName(s["updatedBy"]),
           });
         }
+      }
+
+      const latestSnap = snapshots.find((s) => s.revision === fRev);
+      if (!latestSnap) {
+        throw new VellumError(
+          "INVALID_INPUT",
+          `File '${filename}' at revision ${fRev} is missing matching snapshot revision ${fRev}`,
+          { field: "snapshots" },
+        );
+      }
+      const snapKind = latestSnap.contentKind ?? "text";
+      const snapMime =
+        latestSnap.mimeType ?? (snapKind === "binary" ? DEFAULT_BINARY_MIME_TYPE : DEFAULT_TEXT_MIME_TYPE);
+      if (
+        snapKind !== fContentKind ||
+        snapMime !== fMimeType ||
+        latestSnap.bytes !== fBytes ||
+        latestSnap.lines !== fLines ||
+        latestSnap.body !== fBody ||
+        (latestSnap.sha256 ?? null) !== fSha256 ||
+        (latestSnap.blobKey ?? null) !== fBlobKey
+      ) {
+        throw new VellumError(
+          "INVALID_INPUT",
+          `Latest snapshot revision ${fRev} for '${filename}' does not match current file record`,
+          { field: "snapshots" },
+        );
       }
 
       files.push({

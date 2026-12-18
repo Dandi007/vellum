@@ -22,7 +22,7 @@ import {
   type TokenSummary,
   type VerifyDigestReport,
 } from "../types.js";
-import { decodeCursor, encodeCursor, validatePgSchema } from "../validation.js";
+import { decodeCursor, encodeCursor, formatDigestKey, validatePgSchema } from "../validation.js";
 import type {
   DriverOps,
   SearchFilesParams,
@@ -1522,7 +1522,7 @@ export class PostgresDriver implements StorageDriver {
 
     const fileDigests: VerifyDigestReport["fileDigests"] = {};
     for (const f of fRes.rows) {
-      const k = `${f.tenant}/${f.namespace}/${f.entry_id}/${f.filename}`;
+      const k = formatDigestKey(f.tenant, f.namespace, f.entry_id, f.filename);
       fileDigests[k] = {
         revision: Number(f.revision),
         deleted: f.deleted_at !== null,
@@ -1549,7 +1549,7 @@ export class PostgresDriver implements StorageDriver {
 
     const snapshotDigests: Record<string, string> = {};
     for (const s of sRes.rows) {
-      snapshotDigests[`${s.tenant}/${s.namespace}/${s.entry_id}/${s.filename}@${Number(s.revision)}`] =
+      snapshotDigests[`${formatDigestKey(s.tenant, s.namespace, s.entry_id, s.filename)}@${Number(s.revision)}`] =
         s.content_kind === "binary" ? (s.sha256 ?? sha256("")) : sha256(s.body);
     }
 
