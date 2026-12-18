@@ -1598,11 +1598,30 @@ export async function openVellum(options: VellumOptions): Promise<Vellum> {
           },
         })
       : ops;
+    const wrapPublicApi = <T extends object>(api: T): T =>
+      inTx
+        ? new Proxy(api, {
+            get(target, prop, receiver) {
+              const val = Reflect.get(target, prop, receiver);
+              if (typeof val !== "function") return val;
+              return async (...args: unknown[]) => {
+                assertAccepting();
+                return await (val as (...a: unknown[]) => unknown).apply(target, args);
+              };
+            },
+          })
+        : api;
+    const rawSearch = createSearchFn(rt, guardedOps);
     return {
       surface: {
-        entries: (ns: string) => createEntryApi(rt, guardedOps, inTx, ns, txControl),
-        docs: (ns: string) => createDocumentApi(rt, guardedOps, inTx, ns, txControl),
-        search: createSearchFn(rt, guardedOps),
+        entries: (ns: string) => wrapPublicApi(createEntryApi(rt, guardedOps, inTx, ns, txControl)),
+        docs: (ns: string) => wrapPublicApi(createDocumentApi(rt, guardedOps, inTx, ns, txControl)),
+        search: inTx
+          ? async (actor, input) => {
+              assertAccepting();
+              return await rawSearch(actor, input);
+            }
+          : rawSearch,
       },
       async seal(mode: "commit" | "abort") {
         accepting = false;

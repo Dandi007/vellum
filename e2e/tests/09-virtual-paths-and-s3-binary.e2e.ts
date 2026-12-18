@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Client } from "pg";
@@ -562,20 +563,93 @@ for (const driver of activeDrivers()) {
       const unawaitedFiles = await cases.listFiles(actor, "c-atomic-unawaited");
       expect(unawaitedFiles).toHaveLength(5);
 
-      // Regression 11 (R3 P1-2b): Paused exportRows() iterator MUST NOT pin root readFile/search/computeDigests to a stale snapshot (INV-6)
-      const iter = v.exportRows({ tenant: "acme", namespace: "case" })[Symbol.asyncIterator]();
-      const firstExported = await iter.next();
-      expect(firstExported.done).toBe(false);
-      try {
-        await cases.writeFile(actor, entry.id, "fresh-during-export.md", { body: "limestone-unique-token" });
-        const freshRead = await cases.readFile(actor, entry.id, "fresh-during-export.md");
-        expect(freshRead.body).toBe("limestone-unique-token");
-        const freshSearch = await v.search(actor, { namespace: "case", query: "limestone-unique-token" });
-        expect(freshSearch.items.some((h) => h.filename === "fresh-during-export.md")).toBe(true);
-        const freshDigests = await v.computeDigests({ tenant: "acme", namespace: "case" });
-        expect(freshDigests.fileDigests[`acme/case/${entry.id}/fresh-during-export.md`]?.revision).toBe(1);
-      } finally {
-        await iter.return?.();
+      // Regression 11 (R3 P1-2b + R4 P1-3): Paused exportRows() iterator MUST NOT pin root reads (INV-6)
+      // AND early iter.return() MUST cleanly end PG/SQLite export tx without poisoning the connection pool
+      for (let round = 0; round < 3; round++) {
+        const iter = v.exportRows({ tenant: "acme", namespace: "case" })[Symbol.asyncIterator]();
+        const firstExported = await iter.next();
+        expect(firstExported.done).toBe(false);
+        try {
+          const fname = `fresh-during-export-${round}.md`;
+          const token = `limestone-unique-token-${round}`;
+          await cases.writeFile(actor, entry.id, fname, { body: token });
+          const freshRead = await cases.readFile(actor, entry.id, fname);
+          expect(freshRead.body).toBe(token);
+          const freshSearch = await v.search(actor, { namespace: "case", query: token });
+          expect(freshSearch.items.some((h) => h.filename === fname)).toBe(true);
+          const freshDigests = await v.computeDigests({ tenant: "acme", namespace: "case" });
+          expect(freshDigests.fileDigests[`acme/case/${entry.id}/${fname}`]?.revision).toBe(1);
+        } finally {
+          await iter.return?.();
+        }
+        // Subsequent writes & searches AFTER early iter.return() MUST NOT hit read-only transaction errors
+        const afterName = `after-early-return-${round}.md`;
+        await cases.writeFile(actor, entry.id, afterName, { body: `post-return-${round}` });
+        expect((await cases.readFile(actor, entry.id, afterName)).body).toBe(`post-return-${round}`);
+      }
+
+      // Regression 12 (R4 P1-2): Late tx public read during seal("commit") drain MUST reject with INVALID_INPUT
+      let lateReadOutcome: Promise<unknown> | undefined;
+      await expect(
+        v.withTransaction(async (tx) => {
+          const txCases = tx.entries("case");
+          const { entry: drainEntry } = await txCases.createEntry(actor, {
+            id: "c-drain-read-guard",
+            title: "Drain Read Guard",
+          });
+          // Start an in-flight append that fails during commit drain, leaving a brief drain window
+          const failingDrainOp = txCases.appendFile(actor, drainEntry.id, "log.md", {
+            format: () => {
+              throw new Error("drain-boom");
+            },
+          });
+          failingDrainOp.catch(() => {});
+          lateReadOutcome = new Promise<unknown>((resolve) => {
+            queueMicrotask(() => {
+              queueMicrotask(() => {
+                txCases.getEntry(actor, drainEntry.id).then(
+                  (val) => resolve(val),
+                  (err) => resolve(err),
+                );
+              });
+            });
+          });
+        }),
+      ).rejects.toThrow("drain-boom");
+      const lateErr = await lateReadOutcome;
+      expect(lateErr).toBeInstanceOf(VellumError);
+      expect((lateErr as VellumError).code).toBe("INVALID_INPUT");
+      expect(await cases.getEntry(actor, "c-drain-read-guard")).toBeNull();
+
+      // Regression 13 (R4 P1-1): Relative SQLite path MUST bind to creation cwd even if process.chdir() happens before exportRows()
+      if (driver === "sqlite") {
+        const origCwd = process.cwd();
+        const dirA = join(dataDir(), `rel_a_${randomBytes(4).toString("hex")}`);
+        const dirB = join(dataDir(), `rel_b_${randomBytes(4).toString("hex")}`);
+        mkdirSync(dirA, { recursive: true });
+        mkdirSync(dirB, { recursive: true });
+        let relA: Awaited<ReturnType<typeof openVellum>> | undefined;
+        let relB: Awaited<ReturnType<typeof openVellum>> | undefined;
+        try {
+          process.chdir(dirA);
+          relA = await openVellum({ storage: { driver: "sqlite", path: "relative.db" } });
+          await relA.entries("case").createEntry(actor, { id: "c-from-a", title: "From Dir A" });
+
+          process.chdir(dirB);
+          relB = await openVellum({ storage: { driver: "sqlite", path: "relative.db" } });
+          await relB.entries("case").createEntry(actor, { id: "c-from-b", title: "From Dir B" });
+
+          // Still in dirB: exporting relA MUST export dirA's DB, NOT dirB's DB
+          const exportedAIds: string[] = [];
+          for await (const row of relA.exportRows()) {
+            if (row.kind === "entry") exportedAIds.push(row.id);
+          }
+          expect(exportedAIds).toEqual(["c-from-a"]);
+        } finally {
+          process.chdir(origCwd);
+          if (relA) await relA.close();
+          if (relB) await relB.close();
+        }
       }
 
       // Regression 12 (R3 P1-2a): Same-tick external root read racing an in-memory SQLite transaction MUST NEVER dirty-read uncommitted writes

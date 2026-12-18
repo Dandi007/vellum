@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { computeTitleBoost, locateHitLine } from "../search.js";
 import {
@@ -228,17 +228,19 @@ export class SqliteDriver implements StorageDriver {
   readonly kind = "sqlite" as const;
   private readonly db: DatabaseSync;
   private readonly readDb: DatabaseSync;
+  private readonly dbPath: string;
   private writeChain: Promise<void> = Promise.resolve();
   private activeWriteTx = false;
   private readonly txScope = new AsyncLocalStorage<boolean>();
   private readonly isTxView: boolean = false;
 
-  constructor(private readonly dbPath: string) {
-    if (dbPath !== ":memory:") {
-      mkdirSync(dirname(dbPath), { recursive: true });
+  constructor(dbPath: string) {
+    this.dbPath = dbPath === ":memory:" ? ":memory:" : resolve(dbPath);
+    if (this.dbPath !== ":memory:") {
+      mkdirSync(dirname(this.dbPath), { recursive: true });
     }
-    this.db = new DatabaseSync(dbPath);
-    this.readDb = dbPath === ":memory:" ? this.db : new DatabaseSync(dbPath);
+    this.db = new DatabaseSync(this.dbPath);
+    this.readDb = this.dbPath === ":memory:" ? this.db : new DatabaseSync(this.dbPath);
   }
 
   private async withReader<T>(fn: (rdb: DatabaseSync) => T): Promise<T> {

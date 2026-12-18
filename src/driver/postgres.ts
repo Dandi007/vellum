@@ -1169,8 +1169,11 @@ export class PostgresDriver implements StorageDriver {
 
     // Hold a single REPEATABLE READ READ ONLY MVCC snapshot across entries, files, snapshots, and tokens
     const client = await this.pool.connect();
+    let txStarted = false;
+    let txEnded = false;
     try {
       await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      txStarted = true;
       const entryRes = await client.query<PgEntryRow>(
         `SELECT * FROM ${this.t("entries")} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY tenant, namespace, id`,
         values,
@@ -1266,11 +1269,23 @@ export class PostgresDriver implements StorageDriver {
         }
       }
       await client.query("COMMIT");
+      txEnded = true;
     } catch (err) {
-      await client.query("ROLLBACK").catch(() => {});
+      if (txStarted && !txEnded) {
+        await client.query("ROLLBACK").catch(() => {});
+        txEnded = true;
+      }
       throw err;
     } finally {
-      client.release();
+      let destroyClient = false;
+      if (txStarted && !txEnded) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          destroyClient = true;
+        }
+      }
+      client.release(destroyClient);
     }
   }
 
