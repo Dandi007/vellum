@@ -5,6 +5,9 @@ export type VellumErrorCode =
   | "TITLE_CONFLICT"
   | "EDIT_NOT_FOUND"
   | "EDIT_AMBIGUOUS"
+  | "BINARY_FILE"
+  | "CONTENT_KIND_MISMATCH"
+  | "STORAGE_UNAVAILABLE"
   | "UNAUTHORIZED"
   | "TOKEN_EXPIRED"
   | "FORBIDDEN";
@@ -48,8 +51,48 @@ export interface NamespaceConfig {
   uniqueTitle?: boolean;
   /** Default filename for single-file DocumentAPI (default: "content.md") */
   defaultFilename?: string;
-  /** Maximum UTF-8 byte length per file body (default: 1 MiB) */
+  /** Maximum UTF-8 byte length per text file body (default: 1 MiB) */
   maxBodyBytes?: number;
+  /** Maximum byte length per binary file payload (default: 100 MiB) */
+  maxBinaryBytes?: number;
+}
+
+export type FileContentKind = "text" | "binary";
+
+export interface S3BlobStoreConfig {
+  driver: "s3";
+  endpoint: string;
+  region: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  /** Optional object key prefix inside the bucket */
+  prefix?: string;
+  /** True for path-style S3 (RustFS/MinIO/SeaweedFS); false for virtual-hosted S3 (AWS/Volcengine TOS) */
+  forcePathStyle?: boolean;
+}
+
+export interface BlobPutInput {
+  key: string;
+  body: Uint8Array;
+  contentType: string;
+  sha256: string;
+}
+
+export interface BlobGetResult {
+  stream: ReadableStream<Uint8Array>;
+  bytes: number;
+  contentType?: string;
+}
+
+export interface BlobStore {
+  readonly kind: string;
+  put(input: BlobPutInput): Promise<void>;
+  get(key: string): Promise<BlobGetResult | null>;
+  head(key: string): Promise<{ exists: boolean; bytes?: number }>;
+  delete(key: string): Promise<void>;
+  listKeys?(prefix?: string): AsyncIterable<{ key: string; bytes: number; lastModified?: string }>;
+  close?(): Promise<void>;
 }
 
 export interface TokenizedDoc {
@@ -68,6 +111,7 @@ export interface SearchBackend {
 
 export interface VellumOptions {
   storage: VellumDriverConfig;
+  blobs?: BlobStore | S3BlobStoreConfig;
   namespaces?: Record<string, NamespaceConfig>;
   search?: SearchBackend;
   clock?: () => Date;
@@ -104,6 +148,9 @@ export interface FileMetaRecord {
   namespace: string;
   entryId: string;
   filename: string;
+  contentKind: FileContentKind;
+  mimeType: string;
+  sha256: string | null;
   revision: number;
   lines: number;
   bytes: number;
@@ -117,12 +164,15 @@ export interface FileMetaRecord {
 
 export interface FileRecord extends FileMetaRecord {
   body: string;
+  blobKey: string | null;
 }
 
 export interface FileReadResult {
   entryId: string;
   namespace: string;
   filename: string;
+  contentKind: "text";
+  mimeType: string;
   revision: number;
   body: string;
   lines: number;
@@ -137,10 +187,29 @@ export interface FileReadResult {
   updatedBy: string;
 }
 
+export interface BinaryFileReadResult {
+  entryId: string;
+  namespace: string;
+  filename: string;
+  contentKind: "binary";
+  mimeType: string;
+  sha256: string;
+  revision: number;
+  bytes: number;
+  stream: ReadableStream<Uint8Array>;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: string;
+  updatedBy: string;
+}
+
 export interface FileWriteReceipt {
   entryId: string;
   namespace: string;
   filename: string;
+  contentKind: FileContentKind;
+  mimeType: string;
+  sha256: string | null;
   revision: number;
   lines: number;
   bytes: number;
@@ -152,6 +221,9 @@ export interface SnapshotMetaRecord {
   entryId: string;
   namespace: string;
   filename: string;
+  contentKind: FileContentKind;
+  mimeType: string;
+  sha256: string | null;
   revision: number;
   lines: number;
   bytes: number;
@@ -164,6 +236,7 @@ export interface SnapshotMetaRecord {
 export interface SnapshotRecord extends SnapshotMetaRecord {
   tenant: string;
   body: string;
+  blobKey: string | null;
 }
 
 export interface EditOp {
@@ -251,6 +324,22 @@ export interface DeleteFileInput {
   maintenance?: boolean;
 }
 
+export interface ListFilesOptions {
+  includeDeleted?: boolean;
+  prefix?: string;
+}
+
+export interface WriteBinaryFileInput {
+  data: Uint8Array | AsyncIterable<Uint8Array>;
+  mimeType?: string;
+  expectedRevision?: number;
+  maintenance?: boolean;
+}
+
+export interface ReadBinaryFileOptions {
+  atRevision?: number;
+}
+
 export interface EntryAPI {
   readonly namespace: string;
   createEntry(actor: ActorContext, input: CreateEntryInput): Promise<CreateEntryResult>;
@@ -259,11 +348,14 @@ export interface EntryAPI {
   deleteEntry(actor: ActorContext, entryId: string, input: { expectedRevision: number }): Promise<void>;
   listEntries(actor: ActorContext, filter?: ListEntriesFilter): Promise<ListEntriesResult>;
 
-  listFiles(actor: ActorContext, entryId: string, opts?: { includeDeleted?: boolean }): Promise<FileMetaRecord[]>;
+  listFiles(actor: ActorContext, entryId: string, opts?: ListFilesOptions): Promise<FileMetaRecord[]>;
+  getFileMeta(actor: ActorContext, entryId: string, filename: string, opts?: { includeDeleted?: boolean }): Promise<FileMetaRecord | null>;
   readFile(actor: ActorContext, entryId: string, filename: string, opts?: ReadFileOptions): Promise<FileReadResult>;
   writeFile(actor: ActorContext, entryId: string, filename: string, input: WriteFileInput): Promise<FileWriteReceipt>;
   editFile(actor: ActorContext, entryId: string, filename: string, input: EditFileInput): Promise<FileWriteReceipt>;
   appendFile(actor: ActorContext, entryId: string, filename: string, input: AppendFileInput): Promise<AppendFileResult>;
+  writeBinaryFile(actor: ActorContext, entryId: string, filename: string, input: WriteBinaryFileInput): Promise<FileWriteReceipt>;
+  readBinaryFile(actor: ActorContext, entryId: string, filename: string, opts?: ReadBinaryFileOptions): Promise<BinaryFileReadResult>;
   deleteFile(actor: ActorContext, entryId: string, filename: string, input: DeleteFileInput): Promise<void>;
   listSnapshots(actor: ActorContext, entryId: string, filename: string): Promise<SnapshotMetaRecord[]>;
 }
@@ -410,6 +502,10 @@ export interface TokenAPI {
 /** Lossless NDJSON export/import record for cross-driver and production migrations */
 export interface ExportSnapshotRow {
   revision: number;
+  contentKind?: FileContentKind;
+  mimeType?: string;
+  sha256?: string | null;
+  blobKey?: string | null;
   body: string;
   lines: number;
   bytes: number;
@@ -421,6 +517,10 @@ export interface ExportSnapshotRow {
 
 export interface ExportFileRow {
   filename: string;
+  contentKind?: FileContentKind;
+  mimeType?: string;
+  sha256?: string | null;
+  blobKey?: string | null;
   body: string;
   revision: number;
   lines: number;
@@ -503,6 +603,7 @@ export interface Vellum extends VellumTx {
   readonly tokens: TokenAPI;
   withTransaction<T>(fn: (tx: VellumTx) => Promise<T>): Promise<T>;
   rebuildSearchIndex(): Promise<{ indexedFiles: number }>;
+  listReferencedBlobKeys(filter?: { tenant?: string }): Promise<Set<string>>;
   exportRows(filter?: { tenant?: string; namespace?: string; includeTokens?: boolean }): AsyncIterable<ExportRow>;
   importRows(rows: AsyncIterable<ExportRow> | Iterable<ExportRow>, opts?: ImportOptions): Promise<ImportReport>;
   computeDigests(filter?: { tenant?: string; namespace?: string }): Promise<VerifyDigestReport>;

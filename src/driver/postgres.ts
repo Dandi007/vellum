@@ -22,7 +22,7 @@ import {
   type TokenSummary,
   type VerifyDigestReport,
 } from "../types.js";
-import { decodeCursor, encodeCursor, validatePgSchema } from "../validation.js";
+import { decodeCursor, encodeCursor, formatDigestKey, validatePgSchema } from "../validation.js";
 import type {
   DriverOps,
   SearchFilesParams,
@@ -53,6 +53,10 @@ interface PgFileRow {
   namespace: string;
   entry_id: string;
   filename: string;
+  content_kind: "text" | "binary";
+  mime_type: string;
+  sha256: string | null;
+  blob_key: string | null;
   body: string;
   revision: number;
   lines: number;
@@ -71,6 +75,10 @@ interface PgSnapshotRow {
   entry_id: string;
   filename: string;
   revision: number;
+  content_kind: "text" | "binary";
+  mime_type: string;
+  sha256: string | null;
+  blob_key: string | null;
   body: string;
   lines: number;
   bytes: number;
@@ -125,6 +133,10 @@ function toFile(r: PgFileRow): FileRecord {
     namespace: r.namespace,
     entryId: r.entry_id,
     filename: r.filename,
+    contentKind: r.content_kind === "binary" ? "binary" : "text",
+    mimeType: r.mime_type || "text/plain; charset=utf-8",
+    sha256: r.sha256 ?? null,
+    blobKey: r.blob_key ?? null,
     body: r.body,
     revision: Number(r.revision),
     lines: Number(r.lines),
@@ -138,12 +150,15 @@ function toFile(r: PgFileRow): FileRecord {
   };
 }
 
-function toFileMeta(r: Omit<PgFileRow, "body">): FileMetaRecord {
+function toFileMeta(r: Omit<PgFileRow, "body" | "blob_key">): FileMetaRecord {
   return {
     tenant: r.tenant,
     namespace: r.namespace,
     entryId: r.entry_id,
     filename: r.filename,
+    contentKind: r.content_kind === "binary" ? "binary" : "text",
+    mimeType: r.mime_type || "text/plain; charset=utf-8",
+    sha256: r.sha256 ?? null,
     revision: Number(r.revision),
     lines: Number(r.lines),
     bytes: Number(r.bytes),
@@ -163,6 +178,10 @@ function toSnapshot(r: PgSnapshotRow): SnapshotRecord {
     entryId: r.entry_id,
     filename: r.filename,
     revision: Number(r.revision),
+    contentKind: r.content_kind === "binary" ? "binary" : "text",
+    mimeType: r.mime_type || "text/plain; charset=utf-8",
+    sha256: r.sha256 ?? null,
+    blobKey: r.blob_key ?? null,
     body: r.body,
     lines: Number(r.lines),
     bytes: Number(r.bytes),
@@ -439,13 +458,25 @@ class PgOps implements DriverOps {
     return row ? toFile(row) : null;
   }
 
-  async listFiles(tenant: string, namespace: string, entryId: string, includeDeleted = false): Promise<FileMetaRecord[]> {
-    const sql = includeDeleted
-      ? `SELECT tenant, namespace, entry_id, filename, revision, lines, bytes, next_seq, deleted_at, created_at, updated_at, created_by, updated_by
-         FROM ${this.t("files")} WHERE tenant = $1 AND namespace = $2 AND entry_id = $3 ORDER BY filename ASC`
-      : `SELECT tenant, namespace, entry_id, filename, revision, lines, bytes, next_seq, deleted_at, created_at, updated_at, created_by, updated_by
-         FROM ${this.t("files")} WHERE tenant = $1 AND namespace = $2 AND entry_id = $3 AND deleted_at IS NULL ORDER BY filename ASC`;
-    const res = await this.q<Omit<PgFileRow, "body">>(sql, [tenant, namespace, entryId]);
+  async listFiles(
+    tenant: string,
+    namespace: string,
+    entryId: string,
+    includeDeleted = false,
+    prefix?: string,
+  ): Promise<FileMetaRecord[]> {
+    const where: string[] = ["tenant = $1", "namespace = $2", "entry_id = $3"];
+    const values: unknown[] = [tenant, namespace, entryId];
+    if (!includeDeleted) {
+      where.push("deleted_at IS NULL");
+    }
+    if (prefix) {
+      where.push(`left(filename, char_length($4)) = $4`);
+      values.push(prefix);
+    }
+    const sql = `SELECT tenant, namespace, entry_id, filename, content_kind, mime_type, sha256, revision, lines, bytes, next_seq, deleted_at, created_at, updated_at, created_by, updated_by
+       FROM ${this.t("files")} WHERE ${where.join(" AND ")} ORDER BY filename ASC`;
+    const res = await this.q<Omit<PgFileRow, "body" | "blob_key">>(sql, values);
     return res.rows.map(toFileMeta);
   }
 
@@ -459,18 +490,62 @@ class PgOps implements DriverOps {
 
   async upsertFileAndSnapshot(params: UpsertFileParams): Promise<void> {
     const { file, snapshot, tokenized, updateEntryActivity } = params;
+    // Insert immutable snapshot FIRST so intra-transaction concurrent CAS races fail before mutating `files`
+    if (this.forUpdate) await this.q("SAVEPOINT vellum_insert_snapshot");
+    try {
+      await this.q(
+        `INSERT INTO ${this.t("snapshots")} (
+          tenant, namespace, entry_id, filename, revision, content_kind, mime_type, sha256, blob_key, body, lines, bytes,
+          created_at, updated_at, created_by, updated_by
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+        [
+          snapshot.tenant,
+          snapshot.namespace,
+          snapshot.entryId,
+          snapshot.filename,
+          snapshot.revision,
+          snapshot.contentKind,
+          snapshot.mimeType,
+          snapshot.sha256,
+          snapshot.blobKey,
+          snapshot.body,
+          snapshot.lines,
+          snapshot.bytes,
+          snapshot.createdAt,
+          snapshot.updatedAt,
+          snapshot.createdBy,
+          snapshot.updatedBy,
+        ],
+      );
+      if (this.forUpdate) await this.q("RELEASE SAVEPOINT vellum_insert_snapshot");
+    } catch (err) {
+      if (this.forUpdate) await this.q("ROLLBACK TO SAVEPOINT vellum_insert_snapshot");
+      if (isPgUniqueViolation(err)) {
+        throw new VellumError(
+          "REVISION_CONFLICT",
+          `File '${file.filename}' revision ${snapshot.revision} already committed concurrently`,
+          { current_revision: snapshot.revision },
+        );
+      }
+      throw err;
+    }
+
     await this.q(
       `INSERT INTO ${this.t("files")} (
-        tenant, namespace, entry_id, filename, body, revision, lines, bytes, next_seq, deleted_at,
+        tenant, namespace, entry_id, filename, content_kind, mime_type, sha256, blob_key, body, revision, lines, bytes, next_seq, deleted_at,
         search_tsv, created_at, updated_at, created_by, updated_by
       ) VALUES (
-        $1, $2, $3, $4, $5, $6, $7, $8, $9, NULL,
-        setweight(to_tsvector('simple', $10), 'A') ||
-        setweight(to_tsvector('simple', $11), 'B') ||
-        setweight(to_tsvector('simple', $12), 'C'),
-        $13, $14, $15, $16
+        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NULL,
+        setweight(to_tsvector('simple', $14), 'A') ||
+        setweight(to_tsvector('simple', $15), 'B') ||
+        setweight(to_tsvector('simple', $16), 'C'),
+        $17, $18, $19, $20
       )
       ON CONFLICT (tenant, namespace, entry_id, filename) DO UPDATE SET
+        content_kind = EXCLUDED.content_kind,
+        mime_type = EXCLUDED.mime_type,
+        sha256 = EXCLUDED.sha256,
+        blob_key = EXCLUDED.blob_key,
         body = EXCLUDED.body,
         revision = EXCLUDED.revision,
         lines = EXCLUDED.lines,
@@ -487,6 +562,10 @@ class PgOps implements DriverOps {
         file.namespace,
         file.entryId,
         file.filename,
+        file.contentKind,
+        file.mimeType,
+        file.sha256,
+        file.blobKey,
         file.body,
         file.revision,
         file.lines,
@@ -499,33 +578,6 @@ class PgOps implements DriverOps {
         file.updatedAt,
         file.createdBy,
         file.updatedBy,
-      ],
-    );
-
-    await this.q(
-      `INSERT INTO ${this.t("snapshots")} (
-        tenant, namespace, entry_id, filename, revision, body, lines, bytes,
-        created_at, updated_at, created_by, updated_by
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-      ON CONFLICT (tenant, namespace, entry_id, filename, revision) DO UPDATE SET
-        body = EXCLUDED.body,
-        lines = EXCLUDED.lines,
-        bytes = EXCLUDED.bytes,
-        updated_at = EXCLUDED.updated_at,
-        updated_by = EXCLUDED.updated_by`,
-      [
-        snapshot.tenant,
-        snapshot.namespace,
-        snapshot.entryId,
-        snapshot.filename,
-        snapshot.revision,
-        snapshot.body,
-        snapshot.lines,
-        snapshot.bytes,
-        snapshot.createdAt,
-        snapshot.updatedAt,
-        snapshot.createdBy,
-        snapshot.updatedBy,
       ],
     );
 
@@ -577,8 +629,8 @@ class PgOps implements DriverOps {
   }
 
   async listSnapshots(tenant: string, namespace: string, entryId: string, filename: string): Promise<SnapshotMetaRecord[]> {
-    const res = await this.q<Omit<PgSnapshotRow, "tenant" | "body">>(
-      `SELECT entry_id, namespace, filename, revision, lines, bytes, created_at, updated_at, created_by, updated_by
+    const res = await this.q<Omit<PgSnapshotRow, "tenant" | "body" | "blob_key">>(
+      `SELECT entry_id, namespace, filename, content_kind, mime_type, sha256, revision, lines, bytes, created_at, updated_at, created_by, updated_by
        FROM ${this.t("snapshots")}
        WHERE tenant = $1 AND namespace = $2 AND entry_id = $3 AND filename = $4
        ORDER BY revision DESC`,
@@ -588,6 +640,9 @@ class PgOps implements DriverOps {
       entryId: r.entry_id,
       namespace: r.namespace,
       filename: r.filename,
+      contentKind: r.content_kind === "binary" ? "binary" : "text",
+      mimeType: r.mime_type || "text/plain; charset=utf-8",
+      sha256: r.sha256 ?? null,
       revision: Number(r.revision),
       lines: Number(r.lines),
       bytes: Number(r.bytes),
@@ -632,7 +687,7 @@ class PgOps implements DriverOps {
 
       const sql = `
         WITH tsq AS (SELECT plainto_tsquery('simple', $2) AS q)
-        SELECT f.namespace, f.entry_id, e.title, f.filename, f.body, f.revision, f.lines, f.bytes,
+        SELECT f.namespace, f.entry_id, e.title, f.filename, f.content_kind, f.body, f.revision, f.lines, f.bytes,
                ts_rank_cd(ARRAY[0.1, 0.2, 0.5, 1.0], f.search_tsv, tsq.q) AS rank_score
         FROM ${this.t("files")} f
         JOIN ${this.t("entries")} e ON e.tenant = f.tenant AND e.namespace = f.namespace AND e.id = f.entry_id
@@ -650,6 +705,7 @@ class PgOps implements DriverOps {
         entry_id: string;
         title: string;
         filename: string;
+        content_kind: "text" | "binary";
         body: string;
         revision: number;
         lines: number;
@@ -660,7 +716,7 @@ class PgOps implements DriverOps {
       const hits: SearchHit[] = res.rows.map((row) => {
         const boost = computeTitleBoost(row.title, q, params.tokens);
         const score = Number(row.rank_score || 0) + boost;
-        const loc = locateHitLine(row.body, q, params.tokens);
+        const loc = row.content_kind === "binary" ? { line: 0, snippet: row.filename } : locateHitLine(row.body, q, params.tokens);
         return {
           namespace: row.namespace,
           entryId: row.entry_id,
@@ -703,7 +759,7 @@ class PgOps implements DriverOps {
     }
 
     const sql = `
-      SELECT f.namespace, f.entry_id, e.title, e.tags, f.filename, f.body, f.revision, f.lines, f.bytes
+      SELECT f.namespace, f.entry_id, e.title, e.tags, f.filename, f.content_kind, f.body, f.revision, f.lines, f.bytes
       FROM ${this.t("files")} f
       JOIN ${this.t("entries")} e ON e.tenant = f.tenant AND e.namespace = f.namespace AND e.id = f.entry_id
       WHERE f.deleted_at IS NULL
@@ -717,6 +773,7 @@ class PgOps implements DriverOps {
       title: string;
       tags: string[];
       filename: string;
+      content_kind: "text" | "binary";
       body: string;
       revision: number;
       lines: number;
@@ -726,10 +783,11 @@ class PgOps implements DriverOps {
     const lowerQ = q.toLowerCase();
     const hits: SearchHit[] = [];
     for (const row of res.rows) {
-      const haystack = `${row.title}\n${(row.tags ?? []).join(" ")}\n${row.body}`.toLowerCase();
+      const bodyPart = row.content_kind === "binary" ? row.filename : row.body;
+      const haystack = `${row.title}\n${(row.tags ?? []).join(" ")}\n${bodyPart}`.toLowerCase();
       if (!haystack.includes(lowerQ)) continue;
       const boost = computeTitleBoost(row.title, q, params.tokens);
-      const loc = locateHitLine(row.body, q, params.tokens);
+      const loc = row.content_kind === "binary" ? { line: 0, snippet: row.filename } : locateHitLine(row.body, q, params.tokens);
       hits.push({
         namespace: row.namespace,
         entryId: row.entry_id,
@@ -812,6 +870,10 @@ export class PostgresDriver implements StorageDriver {
           namespace TEXT NOT NULL,
           entry_id TEXT NOT NULL,
           filename TEXT NOT NULL,
+          content_kind TEXT NOT NULL DEFAULT 'text',
+          mime_type TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8',
+          sha256 TEXT,
+          blob_key TEXT,
           body TEXT NOT NULL,
           revision INTEGER NOT NULL,
           lines INTEGER NOT NULL,
@@ -827,6 +889,11 @@ export class PostgresDriver implements StorageDriver {
           FOREIGN KEY (tenant, namespace, entry_id) REFERENCES ${this.t("entries")} (tenant, namespace, id) ON DELETE CASCADE
         );
 
+        ALTER TABLE ${this.t("files")} ADD COLUMN IF NOT EXISTS content_kind TEXT NOT NULL DEFAULT 'text';
+        ALTER TABLE ${this.t("files")} ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8';
+        ALTER TABLE ${this.t("files")} ADD COLUMN IF NOT EXISTS sha256 TEXT;
+        ALTER TABLE ${this.t("files")} ADD COLUMN IF NOT EXISTS blob_key TEXT;
+
         CREATE INDEX IF NOT EXISTS idx_files_search_tsv_gin
           ON ${this.t("files")} USING GIN (search_tsv)
           WHERE deleted_at IS NULL;
@@ -837,6 +904,10 @@ export class PostgresDriver implements StorageDriver {
           entry_id TEXT NOT NULL,
           filename TEXT NOT NULL,
           revision INTEGER NOT NULL,
+          content_kind TEXT NOT NULL DEFAULT 'text',
+          mime_type TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8',
+          sha256 TEXT,
+          blob_key TEXT,
           body TEXT NOT NULL,
           lines INTEGER NOT NULL,
           bytes INTEGER NOT NULL,
@@ -846,6 +917,11 @@ export class PostgresDriver implements StorageDriver {
           updated_by TEXT NOT NULL,
           PRIMARY KEY (tenant, namespace, entry_id, filename, revision)
         );
+
+        ALTER TABLE ${this.t("snapshots")} ADD COLUMN IF NOT EXISTS content_kind TEXT NOT NULL DEFAULT 'text';
+        ALTER TABLE ${this.t("snapshots")} ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8';
+        ALTER TABLE ${this.t("snapshots")} ADD COLUMN IF NOT EXISTS sha256 TEXT;
+        ALTER TABLE ${this.t("snapshots")} ADD COLUMN IF NOT EXISTS blob_key TEXT;
 
         CREATE TABLE IF NOT EXISTS ${this.t("tokens")} (
           id TEXT PRIMARY KEY,
@@ -912,8 +988,8 @@ export class PostgresDriver implements StorageDriver {
   getFile(tenant: string, namespace: string, entryId: string, filename: string, includeDeleted?: boolean) {
     return this.ops.getFile(tenant, namespace, entryId, filename, includeDeleted);
   }
-  listFiles(tenant: string, namespace: string, entryId: string, includeDeleted?: boolean) {
-    return this.ops.listFiles(tenant, namespace, entryId, includeDeleted);
+  listFiles(tenant: string, namespace: string, entryId: string, includeDeleted?: boolean, prefix?: string) {
+    return this.ops.listFiles(tenant, namespace, entryId, includeDeleted, prefix);
   }
   listFilesWithBody(tenant: string, namespace: string, entryId: string, includeDeleted?: boolean) {
     return this.ops.listFilesWithBody(tenant, namespace, entryId, includeDeleted);
@@ -953,17 +1029,22 @@ export class PostgresDriver implements StorageDriver {
         namespace: string;
         entry_id: string;
         filename: string;
+        content_kind: "text" | "binary";
         body: string;
         title: string;
         tags: string[];
       }>(
-        `SELECT f.tenant, f.namespace, f.entry_id, f.filename, f.body, e.title, e.tags
+        `SELECT f.tenant, f.namespace, f.entry_id, f.filename, f.content_kind, f.body, e.title, e.tags
          FROM ${this.t("files")} f
          JOIN ${this.t("entries")} e ON e.tenant = f.tenant AND e.namespace = f.namespace AND e.id = f.entry_id
          WHERE f.deleted_at IS NULL AND e.deleted_at IS NULL`,
       );
       for (const r of res.rows) {
-        const tok = tokenize({ title: r.title, tags: r.tags ?? [], body: r.body });
+        const tok = tokenize({
+          title: r.title,
+          tags: r.tags ?? [],
+          body: r.content_kind === "binary" ? r.filename : r.body,
+        });
         await client.query(
           `UPDATE ${this.t("files")}
            SET search_tsv =
@@ -1056,6 +1137,23 @@ export class PostgresDriver implements StorageDriver {
     }));
   }
 
+  async listReferencedBlobKeys(filter?: { tenant?: string }): Promise<Set<string>> {
+    const keys = new Set<string>();
+    const sql = filter?.tenant
+      ? `SELECT DISTINCT blob_key FROM ${this.t("files")} WHERE blob_key IS NOT NULL AND tenant = $1
+         UNION
+         SELECT DISTINCT blob_key FROM ${this.t("snapshots")} WHERE blob_key IS NOT NULL AND tenant = $1`
+      : `SELECT DISTINCT blob_key FROM ${this.t("files")} WHERE blob_key IS NOT NULL
+         UNION
+         SELECT DISTINCT blob_key FROM ${this.t("snapshots")} WHERE blob_key IS NOT NULL`;
+    const values = filter?.tenant ? [filter.tenant] : [];
+    const res = await this.pool.query<{ blob_key: string }>(sql, values);
+    for (const r of res.rows) {
+      if (r.blob_key) keys.add(r.blob_key);
+    }
+    return keys;
+  }
+
   async *exportRows(filter?: { tenant?: string; namespace?: string; includeTokens?: boolean }): AsyncIterable<ExportRow> {
     const where: string[] = [];
     const values: unknown[] = [];
@@ -1071,8 +1169,11 @@ export class PostgresDriver implements StorageDriver {
 
     // Hold a single REPEATABLE READ READ ONLY MVCC snapshot across entries, files, snapshots, and tokens
     const client = await this.pool.connect();
+    let txStarted = false;
+    let txEnded = false;
     try {
       await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      txStarted = true;
       const entryRes = await client.query<PgEntryRow>(
         `SELECT * FROM ${this.t("entries")} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY tenant, namespace, id`,
         values,
@@ -1094,6 +1195,10 @@ export class PostgresDriver implements StorageDriver {
           );
           const snapshots: ExportSnapshotRow[] = sRes.rows.map((sr) => ({
             revision: Number(sr.revision),
+            contentKind: sr.content_kind === "binary" ? "binary" : "text",
+            mimeType: sr.mime_type || "text/plain; charset=utf-8",
+            sha256: sr.sha256 ?? null,
+            blobKey: sr.blob_key ?? null,
             body: sr.body,
             lines: Number(sr.lines),
             bytes: Number(sr.bytes),
@@ -1104,6 +1209,10 @@ export class PostgresDriver implements StorageDriver {
           }));
           files.push({
             filename: fr.filename,
+            contentKind: fr.content_kind === "binary" ? "binary" : "text",
+            mimeType: fr.mime_type || "text/plain; charset=utf-8",
+            sha256: fr.sha256 ?? null,
+            blobKey: fr.blob_key ?? null,
             body: fr.body,
             revision: Number(fr.revision),
             lines: Number(fr.lines),
@@ -1160,11 +1269,23 @@ export class PostgresDriver implements StorageDriver {
         }
       }
       await client.query("COMMIT");
+      txEnded = true;
     } catch (err) {
-      await client.query("ROLLBACK").catch(() => {});
+      if (txStarted && !txEnded) {
+        await client.query("ROLLBACK").catch(() => {});
+        txEnded = true;
+      }
       throw err;
     } finally {
-      client.release();
+      let destroyClient = false;
+      if (txStarted && !txEnded) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          destroyClient = true;
+        }
+      }
+      client.release(destroyClient);
     }
   }
 
@@ -1243,20 +1364,24 @@ export class PostgresDriver implements StorageDriver {
           report.entriesImported += 1;
 
           for (const f of row.files) {
+            const fKind = f.contentKind ?? "text";
+            const fMime = f.mimeType ?? (fKind === "binary" ? "application/octet-stream" : "text/plain; charset=utf-8");
             const live = !row.deletedAt && !f.deletedAt;
-            const tok = live ? tokenize({ title: row.title, tags: row.tags, body: f.body }) : null;
+            const tok = live
+              ? tokenize({ title: row.title, tags: row.tags, body: fKind === "binary" ? f.filename : f.body })
+              : null;
             await client.query(
               `INSERT INTO ${this.t("files")} (
-                tenant, namespace, entry_id, filename, body, revision, lines, bytes, next_seq, deleted_at,
+                tenant, namespace, entry_id, filename, content_kind, mime_type, sha256, blob_key, body, revision, lines, bytes, next_seq, deleted_at,
                 search_tsv, created_at, updated_at, created_by, updated_by
               ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
                 ${
                   tok
-                    ? "setweight(to_tsvector('simple', $11), 'A') || setweight(to_tsvector('simple', $12), 'B') || setweight(to_tsvector('simple', $13), 'C')"
+                    ? "setweight(to_tsvector('simple', $15), 'A') || setweight(to_tsvector('simple', $16), 'B') || setweight(to_tsvector('simple', $17), 'C')"
                     : "NULL"
                 },
-                $${tok ? 14 : 11}, $${tok ? 15 : 12}, $${tok ? 16 : 13}, $${tok ? 17 : 14}
+                $${tok ? 18 : 15}, $${tok ? 19 : 16}, $${tok ? 20 : 17}, $${tok ? 21 : 18}
               )`,
               tok
                 ? [
@@ -1264,6 +1389,10 @@ export class PostgresDriver implements StorageDriver {
                     row.namespace,
                     row.id,
                     f.filename,
+                    fKind,
+                    fMime,
+                    f.sha256 ?? null,
+                    f.blobKey ?? null,
                     f.body,
                     f.revision,
                     f.lines,
@@ -1283,6 +1412,10 @@ export class PostgresDriver implements StorageDriver {
                     row.namespace,
                     row.id,
                     f.filename,
+                    fKind,
+                    fMime,
+                    f.sha256 ?? null,
+                    f.blobKey ?? null,
                     f.body,
                     f.revision,
                     f.lines,
@@ -1298,17 +1431,23 @@ export class PostgresDriver implements StorageDriver {
             report.filesImported += 1;
 
             for (const s of f.snapshots) {
+              const sKind = s.contentKind ?? fKind;
+              const sMime = s.mimeType ?? (sKind === "binary" ? "application/octet-stream" : "text/plain; charset=utf-8");
               await client.query(
                 `INSERT INTO ${this.t("snapshots")} (
-                  tenant, namespace, entry_id, filename, revision, body, lines, bytes,
+                  tenant, namespace, entry_id, filename, revision, content_kind, mime_type, sha256, blob_key, body, lines, bytes,
                   created_at, updated_at, created_by, updated_by
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
                 [
                   row.tenant,
                   row.namespace,
                   row.id,
                   f.filename,
                   s.revision,
+                  sKind,
+                  sMime,
+                  s.sha256 ?? null,
+                  s.blobKey ?? null,
                   s.body,
                   s.lines,
                   s.bytes,
@@ -1383,12 +1522,14 @@ export class PostgresDriver implements StorageDriver {
       namespace: string;
       entry_id: string;
       filename: string;
+      content_kind: "text" | "binary";
+      sha256: string | null;
       body: string;
       revision: number;
       deleted_at: Date | string | null;
       next_seq: number;
     }>(
-      `SELECT tenant, namespace, entry_id, filename, body, revision, deleted_at, next_seq
+      `SELECT tenant, namespace, entry_id, filename, content_kind, sha256, body, revision, deleted_at, next_seq
        FROM ${this.t("files")} ${clause}
        ORDER BY tenant, namespace, entry_id, filename`,
       values,
@@ -1396,11 +1537,11 @@ export class PostgresDriver implements StorageDriver {
 
     const fileDigests: VerifyDigestReport["fileDigests"] = {};
     for (const f of fRes.rows) {
-      const k = `${f.tenant}/${f.namespace}/${f.entry_id}/${f.filename}`;
+      const k = formatDigestKey(f.tenant, f.namespace, f.entry_id, f.filename);
       fileDigests[k] = {
         revision: Number(f.revision),
         deleted: f.deleted_at !== null,
-        sha256: sha256(f.body),
+        sha256: f.content_kind === "binary" ? (f.sha256 ?? sha256("")) : sha256(f.body),
         nextSeq: Number(f.next_seq),
       };
     }
@@ -1411,9 +1552,11 @@ export class PostgresDriver implements StorageDriver {
       entry_id: string;
       filename: string;
       revision: number;
+      content_kind: "text" | "binary";
+      sha256: string | null;
       body: string;
     }>(
-      `SELECT tenant, namespace, entry_id, filename, revision, body
+      `SELECT tenant, namespace, entry_id, filename, revision, content_kind, sha256, body
        FROM ${this.t("snapshots")} ${clause}
        ORDER BY tenant, namespace, entry_id, filename, revision`,
       values,
@@ -1421,7 +1564,8 @@ export class PostgresDriver implements StorageDriver {
 
     const snapshotDigests: Record<string, string> = {};
     for (const s of sRes.rows) {
-      snapshotDigests[`${s.tenant}/${s.namespace}/${s.entry_id}/${s.filename}@${Number(s.revision)}`] = sha256(s.body);
+      snapshotDigests[`${formatDigestKey(s.tenant, s.namespace, s.entry_id, s.filename)}@${Number(s.revision)}`] =
+        s.content_kind === "binary" ? (s.sha256 ?? sha256("")) : sha256(s.body);
     }
 
     return {

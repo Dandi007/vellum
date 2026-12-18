@@ -18,12 +18,26 @@ export interface NamespaceConfig {
   uniqueTitle?: boolean;
   /** 单文件模式默认文件名（默认 "content.md"） */
   defaultFilename?: string;
-  /** 单文件正文 UTF-8 字节上限（默认 1 MiB） */
+  /** 单文本文件正文 UTF-8 字节上限（默认 1 MiB） */
   maxBodyBytes?: number;
+  /** 单二进制文件字节上限（默认 100 MiB） */
+  maxBinaryBytes?: number;
+}
+
+export interface S3BlobStoreConfig {
+  driver: "s3";
+  endpoint: string;
+  region: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  prefix?: string;
+  forcePathStyle?: boolean;
 }
 
 export interface VellumOptions {
   storage: VellumDriverConfig;
+  blobs?: BlobStore | S3BlobStoreConfig;
   namespaces?: Record<string, NamespaceConfig>;
   search?: SearchBackend;
   clock?: () => Date;
@@ -71,15 +85,19 @@ export interface ActorContext {
 - `listEntries(actor, filter?)`: `{ archived?, includeArchived?, tag?, metaFilter?, updatedSince?, limit?, cursor? }` → `{ items: EntryRecord[], nextCursor: string | null }`
   - `metaFilter` 支持等值与数组包含匹配（PG 直接下推 `JSONB @>` 走 GIN 索引）。
 
-### 3.2 File 正文与版本操作
-- `listFiles(actor, entryId, opts?)` → `FileMetaRecord[]`（不含 `body`，轻量返回 `filename / revision / lines / bytes / updated_at / updated_by`）
-- `readFile(actor, entryId, filename, opts?)`: `{ startLine?, endLine?, maxLines?, maxBytes?, atRevision? }` → `FileReadResult`（含 1-based 行区间切片、`totalLines`、`hasMore`）
-- `writeFile(actor, entryId, filename, input)`: `{ body, expectedRevision?, maintenance? }` → `FileWriteReceipt`（新建不传 `expectedRevision`，已有文件必传）
-- `editFile(actor, entryId, filename, input)`: `{ edits: EditOp[], expectedRevision, maintenance? }` → `FileWriteReceipt`
+### 3.2 File 正文、二进制与版本操作
+- `listFiles(actor, entryId, opts?)`: `{ includeDeleted?, prefix? }` → `FileMetaRecord[]`（不含 `body`，返回 `filename / contentKind / mimeType / sha256 / revision / lines / bytes / updatedAt / updatedBy`；`prefix` 按字面前缀过滤虚拟路径）
+- `getFileMeta(actor, entryId, filename, opts?)` → `FileMetaRecord | null`（轻量检查文件类型与版本元数据，不拉正文或 S3 对象）
+- `readFile(actor, entryId, filename, opts?)`: `{ startLine?, endLine?, maxLines?, maxBytes?, atRevision? }` → `FileReadResult`（仅纯文本；命中二进制文件抛 `BINARY_FILE`）
+- `writeFile(actor, entryId, filename, input)`: `{ body, expectedRevision?, maintenance? }` → `FileWriteReceipt`（新建不传 `expectedRevision`，已有文件必传；覆盖存活二进制文件抛 `CONTENT_KIND_MISMATCH`）
+- `editFile(actor, entryId, filename, input)`: `{ edits: EditOp[], expectedRevision, maintenance? }` → `FileWriteReceipt`（二进制文件抛 `BINARY_FILE`）
 - `appendFile(actor, entryId, filename, input)`: `{ format: (seq: number, now: Date) => string, validate?: (currentBody: string) => void, maintenance? }` → `{ receipt: FileWriteReceipt, seq: number }`
-  - 通过回调把**业务格式与校验**留在上层（例如 Folio 在 `validate` 中校验 `supersedes` 并在 `format` 中渲染 `#n` 标题），而**事务锁与 `next_seq` 原子递增**由 Vellum 兜底。
-- `deleteFile(actor, entryId, filename, input)`: `{ expectedRevision, maintenance? }` → 软删文件并留快照
+  - 通过回调把**业务格式与校验**留在上层，而**事务锁与 `next_seq` 原子递增**由 Vellum 兜底（二进制文件抛 `BINARY_FILE`）。
+- `writeBinaryFile(actor, entryId, filename, input)`: `{ data: Uint8Array | AsyncIterable<Uint8Array>, mimeType?, expectedRevision?, maintenance? }` → `FileWriteReceipt`（预检 CAS → 校验大小并算 SHA-256 → 幂等写入 S3 内容寻址键 → DB 事务复检 CAS 并原子落 `files`/`snapshots`）
+- `readBinaryFile(actor, entryId, filename, opts?)`: `{ atRevision? }` → `BinaryFileReadResult`（含 `stream: ReadableStream<Uint8Array>`、`mimeType`、`sha256`、`bytes`；支持软删后按 `atRevision` 回溯）
+- `deleteFile(actor, entryId, filename, input)`: `{ expectedRevision, maintenance? }` → 软删文件并留快照（统一适用于文本与二进制文件）
 - `listSnapshots(actor, entryId, filename)` → 历史版本元数据清单（按 `revision DESC`）
+- 根级维护接口：`vellum.listReferencedBlobKeys({ tenant? })` → 返回 `files ∪ snapshots` 引用的全部 `blob_key` 集合，供离线孤儿对象回收使用。
 
 ---
 
@@ -162,6 +180,9 @@ export interface SearchBackend {
 | `TITLE_CONFLICT` | `uniqueTitle: true` 命名空间下同租户存活标题重复 | `{ existing_id?: string }` |
 | `EDIT_NOT_FOUND` | `editFile` / `editDocBody` 中某条 `old` 原文未找到 | `{ edit_index: number }` |
 | `EDIT_AMBIGUOUS` | `editFile` / `editDocBody` 中某条 `old` 命中多处 | `{ edit_index: number, matching_lines: number[] }` |
+| `BINARY_FILE` | 对二进制文件调用纯文本 `readFile` / `editFile` / `appendFile` | `{ content_kind?, mime_type?, bytes?, sha256?, revision? }` |
+| `CONTENT_KIND_MISMATCH` | `writeFile` 试图覆盖存活二进制文件，或 `writeBinaryFile` / `readBinaryFile` 命中文本文件 | `{ current_revision? }` |
+| `STORAGE_UNAVAILABLE` | 未配置 `blobs` 存储，或底层 S3 对象存储不可达/缺失对象 | — |
 | `UNAUTHORIZED` | Token 缺失、无效或已吊销 | — |
 | `TOKEN_EXPIRED` | Token 已过有效期 | `{ expired_at: string }` |
 | `FORBIDDEN` | 只读凭据尝试写入，或凭据超出 `namespaces` 白名单 | — |

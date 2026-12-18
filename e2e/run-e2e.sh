@@ -97,14 +97,15 @@ CORE_TESTS=(
   tests/03-concurrency-cas-seq.e2e.ts
   tests/04-multitenant-namespace-tokens.e2e.ts
   tests/05-cjk-search-parity.e2e.ts
+  tests/09-virtual-paths-and-s3-binary.e2e.ts
 )
 
 run_core_phase() {
   local drivers="$1"
   local proj="${PROJECT_BASE}-core-${drivers//,/-}"
   ACTIVE_PROJECTS+=("${proj}")
-  echo "[e2e] Starting isolated postgres:16-alpine stack (${proj}, drivers=${drivers})..."
-  dc "${proj}" up -d --wait postgres
+  echo "[e2e] Starting isolated postgres:16-alpine + rustfs stack (${proj}, drivers=${drivers})..."
+  dc "${proj}" up -d --wait postgres rustfs
 
   # Verify typecheck inside black-box container against packed @dandi007/vellum types
   echo "[e2e] Running black-box TypeScript declaration check..."
@@ -125,16 +126,16 @@ run_restart_phase() {
   local proj="${PROJECT_BASE}-restart"
   ACTIVE_PROJECTS+=("${proj}")
   echo "[e2e] Starting isolated stack for real restart durability (${proj})..."
-  dc "${proj}" up -d --wait postgres
+  dc "${proj}" up -d --wait postgres rustfs
 
-  echo "[e2e] Phase 1/2: Seed multi-revision data, revoked tokens, and tx rollback checks..."
+  echo "[e2e] Phase 1/2: Seed multi-revision data, binary blobs, revoked tokens, and tx rollback checks..."
   run_vitest "${proj}" "sqlite,postgres" "seed" tests/06-tx-and-restart.e2e.ts
 
-  echo "[e2e] Executing REAL 'docker compose restart postgres'..."
-  dc "${proj}" restart postgres
-  dc "${proj}" up -d --wait postgres
+  echo "[e2e] Executing REAL 'docker compose restart postgres rustfs'..."
+  dc "${proj}" restart postgres rustfs
+  dc "${proj}" up -d --wait postgres rustfs
 
-  echo "[e2e] Phase 2/2: Verify snapshots, CJK search, revoked tokens, and contiguous next_seq after restart..."
+  echo "[e2e] Phase 2/2: Verify snapshots, binary blobs, CJK search, revoked tokens, and contiguous next_seq after restart..."
   run_vitest "${proj}" "sqlite,postgres" "verify" tests/06-tx-and-restart.e2e.ts
 }
 
@@ -142,7 +143,7 @@ run_migration_phase() {
   local proj="${PROJECT_BASE}-migration"
   ACTIVE_PROJECTS+=("${proj}")
   echo "[e2e] Starting isolated stack for cross-driver migration roundtrip (${proj})..."
-  dc "${proj}" up -d --wait postgres
+  dc "${proj}" up -d --wait postgres rustfs
   run_vitest "${proj}" "sqlite,postgres" "" tests/07-migration-roundtrip.e2e.ts
 }
 
@@ -150,7 +151,7 @@ run_pbt_phase() {
   local proj="${PROJECT_BASE}-pbt"
   ACTIVE_PROJECTS+=("${proj}")
   echo "[e2e] Starting isolated stack for dual-driver stateful oracle PBT (${proj})..."
-  dc "${proj}" up -d --wait postgres
+  dc "${proj}" up -d --wait postgres rustfs
   run_vitest "${proj}" "sqlite,postgres" "" tests/08-stateful-pbt.e2e.ts
 }
 

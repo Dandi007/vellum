@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { resolveBlobStore } from "./blob/s3.js";
 import type { DriverOps, StorageDriver } from "./driver/interface.js";
 import { PostgresDriver } from "./driver/postgres.js";
 import { SqliteDriver } from "./driver/sqlite.js";
@@ -8,6 +9,8 @@ import {
   type ActorContext,
   type AppendFileInput,
   type AppendFileResult,
+  type BinaryFileReadResult,
+  type BlobStore,
   type CreateDocInput,
   type CreateEntryInput,
   type CreateEntryResult,
@@ -31,7 +34,9 @@ import {
   type ListDocsResult,
   type ListEntriesFilter,
   type ListEntriesResult,
+  type ListFilesOptions,
   type NamespaceConfig,
+  type ReadBinaryFileOptions,
   type ReadFileOptions,
   type SearchBackend,
   type SearchOptions,
@@ -45,12 +50,17 @@ import {
   type VellumOptions,
   type VellumTx,
   type VerifyDigestReport,
+  type WriteBinaryFileInput,
   type WriteFileInput,
 } from "./types.js";
 import {
   applyAtomicEdits,
   assertNoNul,
+  buildTenantBlobKey,
+  DEFAULT_BINARY_MIME_TYPE,
+  DEFAULT_MAX_BINARY_BYTES,
   DEFAULT_SINGLE_FILENAME,
+  DEFAULT_TEXT_MIME_TYPE,
   generateEntryId,
   mergeMeta,
   normalizeTags,
@@ -62,8 +72,10 @@ import {
   validateExpectedRevision,
   validateExportRow,
   validateFilename,
+  validateFilenamePrefix,
   validateIsoTimestamp,
   validateMetaObject,
+  validateMimeType,
   validateNamespace,
   validateTenant,
   validateTitle,
@@ -87,18 +99,142 @@ function assertNamespaceAllowed(actor: ActorContext, namespace: string): void {
 
 interface SharedRuntime {
   driver: StorageDriver;
+  blobs: BlobStore | null;
   namespaces: Record<string, NamespaceConfig>;
   search: SearchBackend;
   clock: () => Date;
 }
 
-function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNamespace: string): EntryAPI {
+async function collectBinaryPayload(
+  data: Uint8Array | AsyncIterable<Uint8Array>,
+  maxBytes: number,
+): Promise<{ buffer: Uint8Array; bytes: number; sha256: string }> {
+  if (data instanceof Uint8Array) {
+    if (data.byteLength > maxBytes) {
+      throw new VellumError(
+        "INVALID_INPUT",
+        `binary payload exceeds maximum size of ${maxBytes} bytes (got ${data.byteLength})`,
+        { field: "data" },
+      );
+    }
+    const copy = Buffer.from(data);
+    const sha256 = createHash("sha256").update(copy).digest("hex");
+    return { buffer: copy, bytes: copy.byteLength, sha256 };
+  }
+  if (data && typeof (data as AsyncIterable<Uint8Array>)[Symbol.asyncIterator] === "function") {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of data) {
+      const copy = Buffer.from(chunk);
+      total += copy.byteLength;
+      if (total > maxBytes) {
+        throw new VellumError(
+          "INVALID_INPUT",
+          `binary payload exceeds maximum size of ${maxBytes} bytes`,
+          { field: "data" },
+        );
+      }
+      chunks.push(copy);
+    }
+    const buffer = Buffer.concat(chunks, total);
+    const sha256 = createHash("sha256").update(buffer).digest("hex");
+    return { buffer, bytes: total, sha256 };
+  }
+  throw new VellumError("INVALID_INPUT", "data must be a Uint8Array or AsyncIterable<Uint8Array>", { field: "data" });
+}
+
+function verifyBinaryStream(
+  source: ReadableStream<Uint8Array>,
+  expectedBytes: number,
+  expectedSha256: string,
+  label: string,
+): ReadableStream<Uint8Array> {
+  const hash = createHash("sha256");
+  let actualBytes = 0;
+  const verifier = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      const buf = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+      actualBytes += buf.byteLength;
+      if (actualBytes > expectedBytes) {
+        controller.error(
+          new VellumError(
+            "STORAGE_UNAVAILABLE",
+            `Binary stream overflow for '${label}': exceeded expected ${expectedBytes} bytes`,
+          ),
+        );
+        return;
+      }
+      hash.update(buf);
+      controller.enqueue(buf);
+    },
+    flush(controller) {
+      if (actualBytes !== expectedBytes) {
+        controller.error(
+          new VellumError(
+            "STORAGE_UNAVAILABLE",
+            `Binary stream length mismatch for '${label}': expected ${expectedBytes} bytes, got ${actualBytes}`,
+          ),
+        );
+        return;
+      }
+      const actualSha = hash.digest("hex");
+      if (actualSha !== expectedSha256) {
+        controller.error(
+          new VellumError(
+            "STORAGE_UNAVAILABLE",
+            `Binary stream digest mismatch for '${label}': expected ${expectedSha256}, got ${actualSha}`,
+          ),
+        );
+      }
+    },
+  });
+  return source.pipeThrough(verifier);
+}
+
+function stripFileMeta(f: FileRecord): FileMetaRecord {
+  return {
+    tenant: f.tenant,
+    namespace: f.namespace,
+    entryId: f.entryId,
+    filename: f.filename,
+    contentKind: f.contentKind,
+    mimeType: f.mimeType,
+    sha256: f.sha256,
+    revision: f.revision,
+    lines: f.lines,
+    bytes: f.bytes,
+    nextSeq: f.nextSeq,
+    deletedAt: f.deletedAt,
+    createdAt: f.createdAt,
+    updatedAt: f.updatedAt,
+    createdBy: f.createdBy,
+    updatedBy: f.updatedBy,
+  };
+}
+
+function createEntryApi(
+  rt: SharedRuntime,
+  ops: DriverOps,
+  inTx: boolean,
+  rawNamespace: string,
+  txControl?: {
+    serialize: <T>(fn: () => Promise<T>) => Promise<T>;
+    assertOpen: () => void;
+  },
+): EntryAPI {
   const namespace = validateNamespace(rawNamespace);
   const nsConfig = rt.namespaces[namespace];
   const uniqueTitle = Boolean(nsConfig?.uniqueTitle);
 
-  const runTx = <T>(fn: (tx: DriverOps) => Promise<T>): Promise<T> =>
-    inTx ? fn(ops) : rt.driver.withTransaction(fn);
+  const runTx = <T>(fn: (tx: DriverOps) => Promise<T>): Promise<T> => {
+    if (inTx) {
+      if (txControl) {
+        return txControl.serialize(() => fn(ops));
+      }
+      return fn(ops);
+    }
+    return rt.driver.withTransaction(fn);
+  };
 
   return {
     namespace,
@@ -153,6 +289,10 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
             namespace,
             entryId: id,
             filename: pf.filename,
+            contentKind: "text",
+            mimeType: DEFAULT_TEXT_MIME_TYPE,
+            sha256: null,
+            blobKey: null,
             body: pf.body,
             revision: 1,
             lines: pf.lines,
@@ -170,6 +310,10 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
             entryId: id,
             filename: pf.filename,
             revision: 1,
+            contentKind: "text",
+            mimeType: DEFAULT_TEXT_MIME_TYPE,
+            sha256: null,
+            blobKey: null,
             body: pf.body,
             lines: pf.lines,
             bytes: pf.bytes,
@@ -184,6 +328,9 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
             entryId: id,
             namespace,
             filename: pf.filename,
+            contentKind: "text",
+            mimeType: DEFAULT_TEXT_MIME_TYPE,
+            sha256: null,
             revision: 1,
             lines: pf.lines,
             bytes: pf.bytes,
@@ -265,7 +412,11 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
           const liveFiles = await tx.listFilesWithBody(actor.tenant, namespace, entryId, false);
           reindexedFiles = liveFiles.map((f) => ({
             filename: f.filename,
-            tokenized: rt.search.tokenizeForIndex({ title, tags, body: f.body }),
+            tokenized: rt.search.tokenizeForIndex({
+              title,
+              tags,
+              body: f.contentKind === "binary" ? f.filename : f.body,
+            }),
           }));
         }
 
@@ -308,15 +459,35 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
       return ops.listEntries(actor.tenant, namespace, normalizedFilter);
     },
 
-    async listFiles(actor: ActorContext, entryId: string, opts?: { includeDeleted?: boolean }): Promise<FileMetaRecord[]> {
+    async listFiles(actor: ActorContext, entryId: string, opts?: ListFilesOptions): Promise<FileMetaRecord[]> {
       validateActorContext(actor);
       assertNamespaceAllowed(actor, namespace);
       validateEntryId(entryId);
+      const prefix = opts?.prefix !== undefined ? validateFilenamePrefix(opts.prefix) : undefined;
       const entry = await ops.getEntry(actor.tenant, namespace, entryId, Boolean(opts?.includeDeleted));
       if (!entry) {
         throw new VellumError("NOT_FOUND", `Entry '${entryId}' not found`);
       }
-      return ops.listFiles(actor.tenant, namespace, entryId, Boolean(opts?.includeDeleted));
+      return ops.listFiles(actor.tenant, namespace, entryId, Boolean(opts?.includeDeleted), prefix);
+    },
+
+    async getFileMeta(
+      actor: ActorContext,
+      entryId: string,
+      filename: string,
+      opts?: { includeDeleted?: boolean },
+    ): Promise<FileMetaRecord | null> {
+      validateActorContext(actor);
+      assertNamespaceAllowed(actor, namespace);
+      validateEntryId(entryId);
+      validateFilename(filename);
+      const includeDeleted = Boolean(opts?.includeDeleted);
+      const entry = await ops.getEntry(actor.tenant, namespace, entryId, includeDeleted);
+      if (!entry) {
+        throw new VellumError("NOT_FOUND", `Entry '${entryId}' not found`);
+      }
+      const file = await ops.getFile(actor.tenant, namespace, entryId, filename, includeDeleted);
+      return file ? stripFileMeta(file) : null;
     },
 
     async readFile(
@@ -341,11 +512,22 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
         if (!snap) {
           throw new VellumError("NOT_FOUND", `Snapshot '${filename}@${opts.atRevision}' not found`);
         }
+        if (snap.contentKind === "binary") {
+          throw new VellumError("BINARY_FILE", `Snapshot '${filename}@${opts.atRevision}' is binary; use readBinaryFile`, {
+            content_kind: "binary",
+            mime_type: snap.mimeType,
+            bytes: snap.bytes,
+            sha256: snap.sha256,
+            revision: snap.revision,
+          });
+        }
         const sliced = sliceLineRange(snap.body, opts);
         return {
           entryId,
           namespace,
           filename,
+          contentKind: "text",
+          mimeType: snap.mimeType,
           revision: snap.revision,
           body: sliced.body,
           lines: sliced.lines,
@@ -369,11 +551,22 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
       if (!file) {
         throw new VellumError("NOT_FOUND", `File '${filename}' not found in '${entryId}'`);
       }
+      if (file.contentKind === "binary") {
+        throw new VellumError("BINARY_FILE", `File '${filename}' is binary; use readBinaryFile`, {
+          content_kind: "binary",
+          mime_type: file.mimeType,
+          bytes: file.bytes,
+          sha256: file.sha256,
+          revision: file.revision,
+        });
+      }
       const sliced = sliceLineRange(file.body, opts);
       return {
         entryId,
         namespace,
         filename,
+        contentKind: "text",
+        mimeType: file.mimeType,
         revision: file.revision,
         body: sliced.body,
         lines: sliced.lines,
@@ -412,6 +605,13 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
         }
         const existing = await tx.getFile(actor.tenant, namespace, entryId, filename, true);
         if (existing && !existing.deletedAt) {
+          if (existing.contentKind === "binary") {
+            throw new VellumError(
+              "CONTENT_KIND_MISMATCH",
+              `File '${filename}' is binary; delete it before replacing with text or use writeBinaryFile`,
+              { current_revision: existing.revision },
+            );
+          }
           if (input.expectedRevision === undefined || existing.revision !== input.expectedRevision) {
             throw new VellumError(
               "REVISION_CONFLICT",
@@ -431,6 +631,10 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
           namespace,
           entryId,
           filename,
+          contentKind: "text",
+          mimeType: DEFAULT_TEXT_MIME_TYPE,
+          sha256: null,
+          blobKey: null,
           body: checked.body,
           revision: nextRevision,
           lines: checked.lines,
@@ -448,6 +652,10 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
           entryId,
           filename,
           revision: nextRevision,
+          contentKind: "text",
+          mimeType: DEFAULT_TEXT_MIME_TYPE,
+          sha256: null,
+          blobKey: null,
           body: checked.body,
           lines: checked.lines,
           bytes: checked.bytes,
@@ -472,6 +680,9 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
           entryId,
           namespace,
           filename,
+          contentKind: "text",
+          mimeType: DEFAULT_TEXT_MIME_TYPE,
+          sha256: null,
           revision: nextRevision,
           lines: checked.lines,
           bytes: checked.bytes,
@@ -503,6 +714,11 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
         if (!existing) {
           throw new VellumError("NOT_FOUND", `File '${filename}' not found in '${entryId}'`);
         }
+        if (existing.contentKind === "binary") {
+          throw new VellumError("BINARY_FILE", `Cannot text-edit binary file '${filename}'`, {
+            current_revision: existing.revision,
+          });
+        }
         if (existing.revision !== input.expectedRevision) {
           throw new VellumError(
             "REVISION_CONFLICT",
@@ -518,6 +734,10 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
 
         const file: FileRecord = {
           ...existing,
+          contentKind: "text",
+          mimeType: existing.mimeType || DEFAULT_TEXT_MIME_TYPE,
+          sha256: null,
+          blobKey: null,
           body: checked.body,
           revision: nextRevision,
           lines: checked.lines,
@@ -531,6 +751,10 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
           entryId,
           filename,
           revision: nextRevision,
+          contentKind: "text",
+          mimeType: file.mimeType,
+          sha256: null,
+          blobKey: null,
           body: checked.body,
           lines: checked.lines,
           bytes: checked.bytes,
@@ -555,6 +779,9 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
           entryId,
           namespace,
           filename,
+          contentKind: "text",
+          mimeType: file.mimeType,
+          sha256: null,
           revision: nextRevision,
           lines: checked.lines,
           bytes: checked.bytes,
@@ -584,6 +811,11 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
         }
         const existing = await tx.getFile(actor.tenant, namespace, entryId, filename, true);
         const isLive = Boolean(existing && !existing.deletedAt);
+        if (isLive && existing!.contentKind === "binary") {
+          throw new VellumError("BINARY_FILE", `Cannot append text to binary file '${filename}'`, {
+            current_revision: existing!.revision,
+          });
+        }
         const currentBody = isLive ? existing!.body : "";
 
         if (input.validate) {
@@ -608,6 +840,10 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
           namespace,
           entryId,
           filename,
+          contentKind: "text",
+          mimeType: DEFAULT_TEXT_MIME_TYPE,
+          sha256: null,
+          blobKey: null,
           body: checked.body,
           revision: nextRevision,
           lines: checked.lines,
@@ -625,6 +861,10 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
           entryId,
           filename,
           revision: nextRevision,
+          contentKind: "text",
+          mimeType: DEFAULT_TEXT_MIME_TYPE,
+          sha256: null,
+          blobKey: null,
           body: checked.body,
           lines: checked.lines,
           bytes: checked.bytes,
@@ -651,6 +891,9 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
             entryId,
             namespace,
             filename,
+            contentKind: "text",
+            mimeType: DEFAULT_TEXT_MIME_TYPE,
+            sha256: null,
             revision: nextRevision,
             lines: checked.lines,
             bytes: checked.bytes,
@@ -659,6 +902,270 @@ function createEntryApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNam
           },
         };
       });
+    },
+
+    async writeBinaryFile(
+      actor: ActorContext,
+      entryId: string,
+      filename: string,
+      input: WriteBinaryFileInput,
+    ): Promise<FileWriteReceipt> {
+      validateActorContext(actor);
+      assertNamespaceAllowed(actor, namespace);
+      assertWriteScope(actor);
+      validateEntryId(entryId);
+      validateFilename(filename);
+      if (input.expectedRevision !== undefined) {
+        validateExpectedRevision(input.expectedRevision);
+      }
+      const mimeType = validateMimeType(input.mimeType, DEFAULT_BINARY_MIME_TYPE);
+      if (!rt.blobs) {
+        throw new VellumError("STORAGE_UNAVAILABLE", "Binary blob storage is not configured");
+      }
+
+      // Fast pre-check before streaming/uploading to S3
+      const preEntry = await ops.getEntry(actor.tenant, namespace, entryId, false);
+      if (!preEntry) {
+        throw new VellumError("NOT_FOUND", `Entry '${entryId}' not found`);
+      }
+      const preFile = await ops.getFile(actor.tenant, namespace, entryId, filename, true);
+      if (preFile && !preFile.deletedAt) {
+        if (preFile.contentKind !== "binary") {
+          throw new VellumError(
+            "CONTENT_KIND_MISMATCH",
+            `File '${filename}' is text; delete it before replacing with binary or use writeFile`,
+            { current_revision: preFile.revision },
+          );
+        }
+        if (input.expectedRevision === undefined || preFile.revision !== input.expectedRevision) {
+          throw new VellumError(
+            "REVISION_CONFLICT",
+            `File '${filename}' revision conflict: expected ${String(input.expectedRevision)}, current is ${preFile.revision}`,
+            { current_revision: preFile.revision },
+          );
+        }
+      } else if (input.expectedRevision !== undefined) {
+        throw new VellumError("NOT_FOUND", `File '${filename}' does not exist in '${entryId}'`);
+      }
+
+      const maxBinaryBytes = nsConfig?.maxBinaryBytes ?? DEFAULT_MAX_BINARY_BYTES;
+      const payload = await collectBinaryPayload(input.data, maxBinaryBytes);
+      const blobKey = buildTenantBlobKey(actor.tenant, payload.sha256);
+
+      // Content-addressed immutable upload (idempotent across retries & concurrent identical blobs)
+      const existingBlob = await rt.blobs.head(blobKey);
+      if (existingBlob.exists) {
+        if (existingBlob.bytes !== undefined && existingBlob.bytes !== payload.bytes) {
+          throw new VellumError(
+            "STORAGE_UNAVAILABLE",
+            `Existing blob '${blobKey}' size mismatch: expected ${payload.bytes}, got ${existingBlob.bytes}`,
+          );
+        }
+      } else {
+        await rt.blobs.put({
+          key: blobKey,
+          body: payload.buffer,
+          contentType: mimeType,
+          sha256: payload.sha256,
+        });
+      }
+      txControl?.assertOpen();
+
+      return runTx(async (tx) => {
+        const entry = await tx.getEntry(actor.tenant, namespace, entryId, false);
+        if (!entry) {
+          throw new VellumError("NOT_FOUND", `Entry '${entryId}' not found`);
+        }
+        const existing = await tx.getFile(actor.tenant, namespace, entryId, filename, true);
+        if (existing && !existing.deletedAt) {
+          if (existing.contentKind !== "binary") {
+            throw new VellumError(
+              "CONTENT_KIND_MISMATCH",
+              `File '${filename}' is text; delete it before replacing with binary or use writeFile`,
+              { current_revision: existing.revision },
+            );
+          }
+          if (input.expectedRevision === undefined || existing.revision !== input.expectedRevision) {
+            throw new VellumError(
+              "REVISION_CONFLICT",
+              `File '${filename}' revision conflict: expected ${String(input.expectedRevision)}, current is ${existing.revision}`,
+              { current_revision: existing.revision },
+            );
+          }
+        } else if (input.expectedRevision !== undefined) {
+          throw new VellumError("NOT_FOUND", `File '${filename}' does not exist in '${entryId}'`);
+        }
+
+        const nowIso = rt.clock().toISOString();
+        const nextRevision = existing ? existing.revision + 1 : 1;
+        const nextSeq = existing && !existing.deletedAt ? existing.nextSeq : 1;
+        const file: FileRecord = {
+          tenant: actor.tenant,
+          namespace,
+          entryId,
+          filename,
+          contentKind: "binary",
+          mimeType,
+          sha256: payload.sha256,
+          blobKey,
+          body: "",
+          revision: nextRevision,
+          lines: 0,
+          bytes: payload.bytes,
+          nextSeq,
+          deletedAt: null,
+          createdAt: existing && !existing.deletedAt ? existing.createdAt : nowIso,
+          updatedAt: nowIso,
+          createdBy: existing && !existing.deletedAt ? existing.createdBy : actor.actor,
+          updatedBy: actor.actor,
+        };
+        const snapshot: SnapshotRecord = {
+          tenant: actor.tenant,
+          namespace,
+          entryId,
+          filename,
+          revision: nextRevision,
+          contentKind: "binary",
+          mimeType,
+          sha256: payload.sha256,
+          blobKey,
+          body: "",
+          lines: 0,
+          bytes: payload.bytes,
+          createdAt: file.createdAt,
+          updatedAt: nowIso,
+          createdBy: file.createdBy,
+          updatedBy: actor.actor,
+        };
+        const tokenized = rt.search.tokenizeForIndex({
+          title: entry.title,
+          tags: entry.tags,
+          body: filename,
+        });
+
+        let updateEntryActivity: { updatedAt: string; updatedBy: string } | undefined;
+        if (!input.maintenance) {
+          updateEntryActivity = { updatedAt: nowIso, updatedBy: actor.actor };
+        }
+        await tx.upsertFileAndSnapshot({ file, snapshot, tokenized, updateEntryActivity });
+
+        return {
+          entryId,
+          namespace,
+          filename,
+          contentKind: "binary",
+          mimeType,
+          sha256: payload.sha256,
+          revision: nextRevision,
+          lines: 0,
+          bytes: payload.bytes,
+          updatedAt: nowIso,
+          updatedBy: actor.actor,
+        };
+      });
+    },
+
+    async readBinaryFile(
+      actor: ActorContext,
+      entryId: string,
+      filename: string,
+      opts?: ReadBinaryFileOptions,
+    ): Promise<BinaryFileReadResult> {
+      validateActorContext(actor);
+      assertNamespaceAllowed(actor, namespace);
+      validateEntryId(entryId);
+      validateFilename(filename);
+      if (!rt.blobs) {
+        throw new VellumError("STORAGE_UNAVAILABLE", "Binary blob storage is not configured");
+      }
+
+      if (opts?.atRevision !== undefined) {
+        validateExpectedRevision(opts.atRevision, "atRevision");
+        const entry = await ops.getEntry(actor.tenant, namespace, entryId, true);
+        if (!entry) {
+          throw new VellumError("NOT_FOUND", `Entry '${entryId}' not found`);
+        }
+        const snap = await ops.getSnapshot(actor.tenant, namespace, entryId, filename, opts.atRevision);
+        if (!snap) {
+          throw new VellumError("NOT_FOUND", `Snapshot '${filename}@${opts.atRevision}' not found`);
+        }
+        if (snap.contentKind !== "binary") {
+          throw new VellumError(
+            "CONTENT_KIND_MISMATCH",
+            `Snapshot '${filename}@${opts.atRevision}' is text; use readFile`,
+          );
+        }
+        if (!snap.blobKey || !snap.sha256) {
+          throw new VellumError("STORAGE_UNAVAILABLE", `Binary snapshot '${filename}@${opts.atRevision}' has missing blob reference`);
+        }
+        const blob = await rt.blobs.get(snap.blobKey);
+        if (!blob) {
+          throw new VellumError("STORAGE_UNAVAILABLE", `Blob object missing for '${filename}@${opts.atRevision}'`);
+        }
+        if (blob.bytes >= 0 && blob.bytes !== snap.bytes) {
+          await blob.stream.cancel().catch(() => {});
+          throw new VellumError(
+            "STORAGE_UNAVAILABLE",
+            `Blob size mismatch for '${filename}@${opts.atRevision}': expected ${snap.bytes}, got ${blob.bytes}`,
+          );
+        }
+        return {
+          entryId,
+          namespace,
+          filename,
+          contentKind: "binary",
+          mimeType: snap.mimeType,
+          sha256: snap.sha256,
+          revision: snap.revision,
+          bytes: snap.bytes,
+          stream: verifyBinaryStream(blob.stream, snap.bytes, snap.sha256, `${filename}@${opts.atRevision}`),
+          createdAt: snap.createdAt,
+          updatedAt: snap.updatedAt,
+          createdBy: snap.createdBy,
+          updatedBy: snap.updatedBy,
+        };
+      }
+
+      const entry = await ops.getEntry(actor.tenant, namespace, entryId, false);
+      if (!entry) {
+        throw new VellumError("NOT_FOUND", `Entry '${entryId}' not found`);
+      }
+      const file = await ops.getFile(actor.tenant, namespace, entryId, filename, false);
+      if (!file) {
+        throw new VellumError("NOT_FOUND", `File '${filename}' not found in '${entryId}'`);
+      }
+      if (file.contentKind !== "binary") {
+        throw new VellumError("CONTENT_KIND_MISMATCH", `File '${filename}' is text; use readFile`);
+      }
+      if (!file.blobKey || !file.sha256) {
+        throw new VellumError("STORAGE_UNAVAILABLE", `Binary file '${filename}' has missing blob reference`);
+      }
+      const blob = await rt.blobs.get(file.blobKey);
+      if (!blob) {
+        throw new VellumError("STORAGE_UNAVAILABLE", `Blob object missing for '${filename}'`);
+      }
+      if (blob.bytes >= 0 && blob.bytes !== file.bytes) {
+        await blob.stream.cancel().catch(() => {});
+        throw new VellumError(
+          "STORAGE_UNAVAILABLE",
+          `Blob size mismatch for '${filename}': expected ${file.bytes}, got ${blob.bytes}`,
+        );
+      }
+      return {
+        entryId,
+        namespace,
+        filename,
+        contentKind: "binary",
+        mimeType: file.mimeType,
+        sha256: file.sha256,
+        revision: file.revision,
+        bytes: file.bytes,
+        stream: verifyBinaryStream(blob.stream, file.bytes, file.sha256, filename),
+        createdAt: file.createdAt,
+        updatedAt: file.updatedAt,
+        createdBy: file.createdBy,
+        updatedBy: file.updatedBy,
+      };
     },
 
     async deleteFile(actor: ActorContext, entryId: string, filename: string, input: DeleteFileInput): Promise<void> {
@@ -725,10 +1232,19 @@ function toDocSummary(e: EntryRecord): DocSummaryRecord {
   };
 }
 
-function createDocumentApi(rt: SharedRuntime, ops: DriverOps, inTx: boolean, rawNamespace: string): DocumentAPI {
+function createDocumentApi(
+  rt: SharedRuntime,
+  ops: DriverOps,
+  inTx: boolean,
+  rawNamespace: string,
+  txControl?: {
+    serialize: <T>(fn: () => Promise<T>) => Promise<T>;
+    assertOpen: () => void;
+  },
+): DocumentAPI {
   const namespace = validateNamespace(rawNamespace);
   const defaultFilename = validateFilename(rt.namespaces[namespace]?.defaultFilename ?? DEFAULT_SINGLE_FILENAME);
-  const entryApi = createEntryApi(rt, ops, inTx, namespace);
+  const entryApi = createEntryApi(rt, ops, inTx, namespace, txControl);
 
   return {
     namespace,
@@ -1009,22 +1525,125 @@ export async function openVellum(options: VellumOptions): Promise<Vellum> {
           poolMax: options.storage.poolMax,
         });
 
+  const blobs = resolveBlobStore(options.blobs);
+
   await driver.init();
 
   const rt: SharedRuntime = {
     driver,
+    blobs,
     namespaces,
     search: options.search ?? new JiebaSearchBackend(),
     clock: options.clock ?? (() => new Date()),
   };
 
-  const makeTxSurface = (ops: DriverOps, inTx: boolean): VellumTx => ({
-    entries: (ns: string) => createEntryApi(rt, ops, inTx, ns),
-    docs: (ns: string) => createDocumentApi(rt, ops, inTx, ns),
-    search: createSearchFn(rt, ops),
-  });
+  const makeTxSurface = (
+    ops: DriverOps,
+    inTx: boolean,
+  ): { surface: VellumTx; seal: (mode: "commit" | "abort") => Promise<void> } => {
+    let accepting = true;
+    let closed = false;
+    let drainingForCommit = false;
+    let hasInFlightError = false;
+    let inFlightError: unknown = undefined;
+    let txTail: Promise<void> = Promise.resolve();
+    const assertOpen = () => {
+      if (closed) {
+        throw new VellumError("INVALID_INPUT", "Transaction has already ended");
+      }
+    };
+    const assertAccepting = () => {
+      if (!accepting || closed) {
+        throw new VellumError("INVALID_INPUT", "Transaction has already ended");
+      }
+    };
+    const txControl = inTx
+      ? {
+          assertOpen: assertAccepting,
+          serialize<T>(fn: () => Promise<T>): Promise<T> {
+            assertAccepting();
+            const prev = txTail;
+            let release!: () => void;
+            txTail = new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            return prev.then(async () => {
+              try {
+                assertAccepting();
+                try {
+                  return await fn();
+                } catch (err) {
+                  if (drainingForCommit && !hasInFlightError) {
+                    hasInFlightError = true;
+                    inFlightError = err;
+                  }
+                  throw err;
+                }
+              } finally {
+                release();
+              }
+            });
+          },
+        }
+      : undefined;
+    const guardedOps: DriverOps = inTx
+      ? new Proxy(ops, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (typeof val !== "function") return val;
+            return (...args: unknown[]) => {
+              assertOpen();
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          },
+        })
+      : ops;
+    const wrapPublicApi = <T extends object>(api: T): T =>
+      inTx
+        ? new Proxy(api, {
+            get(target, prop, receiver) {
+              const val = Reflect.get(target, prop, receiver);
+              if (typeof val !== "function") return val;
+              return async (...args: unknown[]) => {
+                assertAccepting();
+                return await (val as (...a: unknown[]) => unknown).apply(target, args);
+              };
+            },
+          })
+        : api;
+    const rawSearch = createSearchFn(rt, guardedOps);
+    return {
+      surface: {
+        entries: (ns: string) => wrapPublicApi(createEntryApi(rt, guardedOps, inTx, ns, txControl)),
+        docs: (ns: string) => wrapPublicApi(createDocumentApi(rt, guardedOps, inTx, ns, txControl)),
+        search: inTx
+          ? async (actor, input) => {
+              assertAccepting();
+              return await rawSearch(actor, input);
+            }
+          : rawSearch,
+      },
+      async seal(mode: "commit" | "abort") {
+        accepting = false;
+        if (mode === "abort") {
+          closed = true;
+          await txTail;
+          return;
+        }
+        drainingForCommit = true;
+        try {
+          await txTail;
+        } finally {
+          closed = true;
+        }
+        if (hasInFlightError) {
+          throw inFlightError;
+        }
+      },
+    };
+  };
 
-  const rootSurface = makeTxSurface(driver, false);
+  const rootSurface = makeTxSurface(driver, false).surface;
   const tokens = createTokenApi(rt);
 
   return {
@@ -1033,12 +1652,28 @@ export async function openVellum(options: VellumOptions): Promise<Vellum> {
     ...rootSurface,
 
     async withTransaction<T>(fn: (tx: VellumTx) => Promise<T>): Promise<T> {
-      return driver.withTransaction((txOps) => fn(makeTxSurface(txOps, true)));
+      return driver.withTransaction(async (txOps) => {
+        const txHandle = makeTxSurface(txOps, true);
+        let result: T;
+        try {
+          result = await fn(txHandle.surface);
+        } catch (err) {
+          await txHandle.seal("abort");
+          throw err;
+        }
+        await txHandle.seal("commit");
+        return result;
+      });
     },
 
     async rebuildSearchIndex(): Promise<{ indexedFiles: number }> {
       const indexedFiles = await driver.rebuildSearchIndex((fields) => rt.search.tokenizeForIndex(fields));
       return { indexedFiles };
+    },
+
+    async listReferencedBlobKeys(filter?: { tenant?: string }): Promise<Set<string>> {
+      if (filter?.tenant) validateTenant(filter.tenant);
+      return driver.listReferencedBlobKeys(filter);
     },
 
     exportRows(filter?: { tenant?: string; namespace?: string; includeTokens?: boolean }): AsyncIterable<ExportRow> {
@@ -1071,7 +1706,11 @@ export async function openVellum(options: VellumOptions): Promise<Vellum> {
     },
 
     async close(): Promise<void> {
-      await driver.close();
+      try {
+        await blobs?.close?.();
+      } finally {
+        await driver.close();
+      }
     },
   };
 }
